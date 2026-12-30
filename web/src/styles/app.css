@@ -262,6 +262,18 @@
   overflow: hidden;
 }
 
+/* Account context is secondary to the subject and must not grow the row. */
+.row-account {
+  flex: 0 1 min(32%, 120px);
+  min-width: 0;
+  max-width: min(32%, 120px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: calc(12px * var(--scale));
+}
+
 .row-subject {
   flex-shrink: 0;
   max-width: 68%;

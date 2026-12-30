@@ -2,7 +2,7 @@ import type { Actions } from "../actions"
 import { el, keycaps, modSymbol } from "../dom"
 import { fmtCount, fmtRowTime } from "../format"
 import { icon } from "../icons"
-import type { AppState, ConvKey, DraftRowData, ThreadRow } from "../types"
+import type { AppState, ConvKey, DirectoryData, DraftRowData, ThreadRow } from "../types"
 
 export function threadCursorId(key: ConvKey): string {
   return `${key.account}\x1f${key.id}`
@@ -30,6 +30,19 @@ export interface RenderListOptions {
   tag?: "main" | "section" | "div"
 }
 
+// Only the unified inbox needs account context. A missing account must never be guessed.
+export function inboxAccountLabel(
+  state: Pick<AppState, "scope" | "searchQuery"> & { dir: Pick<DirectoryData, "accounts"> | null },
+  id: string,
+): string {
+  const accounts = state.dir?.accounts ?? []
+  if (state.scope !== "@inboxes" || state.searchQuery !== null || accounts.length < 2) return ""
+  const account = accounts.find((a) => a.info.id === id)?.info
+  if (!account) return ""
+  const duplicate = accounts.some((a) => a.info.id !== id && a.info.name === account.name)
+  return (!account.name || duplicate ? account.address || account.name : account.name) || ""
+}
+
 function buildThreadRow(
   thread: ThreadRow,
   state: AppState,
@@ -41,6 +54,7 @@ function buildThreadRow(
   const senderLabel = thread.participants || f.sender || f.sender_address || "(No sender)"
   const subjectLabel = f.subject || "(No subject)"
   const previewLabel = f.preview || ""
+  const accountLabel = inboxAccountLabel(state, thread.key.account)
   const isCursor = state.cursorKey === id
   const isReading = activeKey !== null && activeKey === id
 
@@ -69,6 +83,7 @@ function buildThreadRow(
     el(
       "div",
       { class: "row-main" },
+      accountLabel ? el("span", { class: "row-account", title: `Account: ${accountLabel}`, "aria-label": `Account: ${accountLabel}` }, accountLabel) : null,
       el("span", { class: "row-subject" }, subjectLabel),
       previewLabel ? el("span", { class: "row-preview" }, previewLabel) : null,
     ),

@@ -210,7 +210,9 @@ fn fgv_member(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row
     let fill = triage_fill(s, k, i, r)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
     let time_w = time_col_w(mut v)
-    let room = m.list.w - TEXT_X - FGV_INDENT - END_X - time_w - PANE_GAP - pane_marks_w(r)
+    let account = pane_row_account_label(s, r)
+    let account_w: f32 = if account == "" { 0.0 } else { PANE_ACCOUNT_W + PANE_GAP }
+    let room = m.list.w - TEXT_X - FGV_INDENT - END_X - time_w - PANE_GAP - pane_marks_w(r) - account_w
     let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
     paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
@@ -225,6 +227,7 @@ fn fgv_member(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row
             at: ui.Rect.new(DOT_X - ROW_INSET - 3.5, 0.0, 7.0, 7.0), fill: k.accent, radius: 3.5, pin_y: .Center
         })
     }
+    pane_row_account(mut v, k, account)
     let f = font(PT_ROW, if r.unread { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
     if roomy {
         line(mut v, "subject", subject, .Hug, PANE_ROW_LH, f, k.body)
@@ -267,11 +270,14 @@ fn fgv_member_two(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32
     pane_marks(mut v, k, r)
     line(mut v, "when", r.when, .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move top)
+    let detail = v.open_row("detail", ui.Box { w: .Fill, h: .Fixed(PANE_ROW_LH), gap: 8.0, align: .Center })
+    pane_row_account(mut v, k, pane_row_account_label(s, r))
     if r.preview.len() > 240 {
         line(mut v, "preview", first_words(r.preview, 240), .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
     } else {
         line(mut v, "preview", r.preview, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
     }
+    v.end(move detail)
     v.end(move c)
     triage_check(mut v, s, k, i, r, h)
     v.end(move box)

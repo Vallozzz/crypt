@@ -1799,3 +1799,54 @@ test "SearchServer preserves Storage error without replaying when A gets 401 and
         assert logins[0].secret == "ya29.a-fresh"
     }
 }
+
+test "#148 SearchServer live scope searches two scripted providers and reports offline account" {
+    provide { std.sys.Host, sqlite.SqliteSys, TokenScripted, TokenWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        for acct in ["a", "b", "c"] {
+            let _ = post.ensure_account(mut db, acct, acct, "gmail", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+        }
+        let logins: Vec<SignIn> = []
+        for acct in ["a", "b"] {
+            let address = "${acct}@example.invalid"
+            logins.push(SignIn {
+                kind: "gmail", account: acct.clone(), address: address.clone(), username: address,
+                host: "gmail.googleapis.com", port: 443, secret: "ya29.test-token", folder: "INBOX",
+                smtp_host: "", smtp_port: 0, smtp_username: "", smtp_secret: "",
+                oauth: true, smtp_oauth: false, send: false, write: false
+            })
+        }
+        TokenScript.set_reply(tt_http_json("200 OK", r#"{"emailAddress":"a@example.invalid","historyId":"100"}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"messages":[],"resultSizeEstimate":0}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"emailAddress":"b@example.invalid","historyId":"100"}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"messages":[],"nextPageToken":"more","resultSizeEstimate":1}"#))
+        let auth: Vec<AuthFailure> = []
+        let args = json_value(r#"{"text":"invoice","scope":"@live","limit":200}"#)
+        let answer = provider_search(mut db, logins, args, mut auth)?
+        let result = field(field(json_value(answer), "ok"), "ServerSearch")
+        assert wire_flag(result, "ran") && length(field(result, "searched")) == 2
+        assert wire_string(wire_at(field(result, "searched"), 0)) == "a"
+        assert wire_string(wire_at(field(result, "searched"), 1)) == "b"
+        assert wire_string(wire_at(field(result, "partial"), 0)) == "b"
+        let skipped = wire_at(field(result, "not_searched"), 0)
+        assert wire_string(wire_at(skipped, 0)) == "c" && wire_string(wire_at(skipped, 1)) == "offline"
+        assert TokenScript.dials() == 4 && auth.len() == 0
+
+        // The preexisting manual per-account path must not dial the second
+        // provider or report the offline third one as belonging to its scope.
+        TokenScript.set_reply(tt_http_json("200 OK", r#"{"emailAddress":"a@example.invalid","historyId":"100"}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"messages":[],"resultSizeEstimate":0}"#))
+        let scoped = json_value(r#"{"text":"invoice","scope":"@live-account:a","limit":200}"#)
+        let scoped_answer = provider_search(mut db, logins, scoped, mut auth)?
+        let scoped_result = field(field(json_value(scoped_answer), "ok"), "ServerSearch")
+        assert length(field(scoped_result, "searched")) == 1
+        assert wire_string(wire_at(field(scoped_result, "searched"), 0)) == "a"
+        assert length(field(scoped_result, "not_searched")) == 0
+        assert TokenScript.dials() == 6 && auth.len() == 0
+    }
+}

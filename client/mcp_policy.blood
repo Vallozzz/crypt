@@ -481,8 +481,33 @@ pub fn agent_write_json(mut out: post.Out, p: AgentPolicy) {
     out.end_obj()
 }
 
-/// Atomically saves `policies` to `<profile_dir>/agents.json` with mode 0600.
-pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs { std.sys.Fs } {
+/// Guards all policy writers with a stable, private sidecar lock. Atomic rename
+/// alone does not serialize a read-modify-write (e.g. connection tracking racing
+/// with an owner revoking Manage). Never remove the sidecar: another process
+/// might still hold the old inode. Busy/unusable locks fail closed for writes.
+priv fn agents_write_lock(profile_dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let path = agents_path(profile_dir)
+    if path == "" { return .None }
+    let lock_path = "${path}.lock"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384u32)?
+    } catch { std.sys.IoError { .. } => return .None }
+    let safe = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || (!std.os.windows() && (st.mode & 63u16) != 0u16) { false }
+        else {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            let named = std.sys.Fs.lstat(lock_path)?
+            named.kind is .File && named.dev == st.dev && named.inode == st.inode && named.inode_hi == st.inode_hi
+                && (st.inode != 0 || st.inode_hi != 0)
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !safe { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+/// Caller must hold agents_write_lock through the entire read-modify-write.
+priv fn agents_save_locked(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs { std.sys.Fs } {
     let path = agents_path(profile_dir)
     if path.len() == 0 { return false }
     let out = post.Out.new()
@@ -494,6 +519,13 @@ pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs {
     out.end_list()
     out.end_obj()
     fs_write_atomic_0600(path, "${out.finish()}\n")
+}
+
+/// Saves an explicit owner policy snapshot with mode 0600, under the same lock.
+pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs { std.sys.Fs } {
+    let .Some(lock) = agents_write_lock(profile_dir) else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
+    agents_save_locked(profile_dir, policies)
 }
 
 /// Looks up `client_id` in `<profile_dir>/agents.json`. Missing file returns defaults;
@@ -511,6 +543,8 @@ pub fn agent_get(profile_dir: str, client_id: str) -> AgentPolicy needs { std.sy
 
 /// Inserts or updates a client policy in `<profile_dir>/agents.json`. Refuses to overwrite an unreadable/corrupt file.
 pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { std.sys.Fs } {
+    let .Some(lock) = agents_write_lock(profile_dir) else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
     let .Ok(all) = agents_load_checked(profile_dir) else { return false }
     let replaced = false
     for i in 0..all.len() {
@@ -526,29 +560,34 @@ pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { 
         if all.len() >= AGENT_CLIENTS_MAX { return false }
         all.push(move policy)
     }
-    agents_save(profile_dir, all)
+    agents_save_locked(profile_dir, all)
 }
 
 /// Records that `client_id` connected, creating a default entry if not yet present.
 pub fn agent_touch(profile_dir: str, client_id: str, now_ms: u64) needs { std.sys.Fs } {
     if profile_dir.len() == 0 { return }
+    let .Some(lock) = agents_write_lock(profile_dir) else { return }
+    defer std.sys.Fs.close_quiet(move lock)
     let id = agent_clean_id(client_id)
     let .Ok(all) = agents_load_checked(profile_dir) else { return }
     for i in 0..all.len() {
         if all[i].id == id {
-            if now_ms > all[i].seen_ms + 60_000 {
+            if now_ms > all[i].seen_ms && now_ms - all[i].seen_ms > 60_000 {
                 all[i].seen_ms = now_ms
-                let _ = agents_save(profile_dir, all)
+                let _ = agents_save_locked(profile_dir, all)
             }
             return
         }
     }
-    let p = AgentPolicy { id, first_ms: now_ms, seen_ms: now_ms }
-    let _ = agent_upsert(profile_dir, move p)
+    if all.len() >= AGENT_CLIENTS_MAX { return }
+    all.push(AgentPolicy { id, first_ms: now_ms, seen_ms: now_ms })
+    let _ = agents_save_locked(profile_dir, all)
 }
 
 /// Removes `client_id` from `<profile_dir>/agents.json`. Returns true if it was present and saved.
 pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs } {
+    let .Some(lock) = agents_write_lock(profile_dir) else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
     let id = agent_clean_id(client_id)
     let .Ok(all) = agents_load_checked(profile_dir) else { return false }
     let found = false
@@ -562,7 +601,7 @@ pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs
         }
     }
     if !found { return false }
-    agents_save(profile_dir, all)
+    agents_save_locked(profile_dir, all)
 }
 
 /// Whether `policy` allows an exact account ID (never prefix-matching `"acct:other"`).

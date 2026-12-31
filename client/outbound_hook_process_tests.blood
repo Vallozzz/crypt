@@ -1,0 +1,62 @@
+namespace crypt
+
+/// This exercises real child process stdin and status on Unix. Windows uses
+/// the same Blood SpawnOptions path, but no fixture executable is assumed.
+test "outbound command hooks deliver exact JSON and expose child results" {
+    provide { std.sys.Host, NativeOutboundHookProcess } {
+        // Windows CI can compile the standalone fixture and supply this path.
+        // The native process path is otherwise exercised on Unix below.
+        let fixture = std.sys.Env.var("CRYPT_HOOK_TEST_EXE") ?? ""
+        if std.os.windows() && fixture == "" { return }
+        let event = "{\"event\":\"mail.arrived\",\"test\":true}"
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-hook-stdin-test")
+        let file = std.os.temp_name(dir, "crypt-hook-stdin-test", pid, seed)
+        defer { let _ = try std.sys.Fs.remove(file) }
+        std.sys.Fs.write_atomic(file, event)?
+        if fixture != "" {
+            let output = "${file}.json"
+            defer { let _ = try std.sys.Fs.remove(output) }
+            let copied = outbound_hook_execute([fixture.clone(), "copy", output.clone()], event, 2_000_000_000)
+            assert copied.state == "ok" && copied.exit_code == .Some(0)
+            assert std.sys.Fs.read_text(output)? == event
+            let wrong = outbound_hook_execute([fixture.clone(), "exit", "17"], event, 2_000_000_000)
+            assert wrong.state == "exit_error" && wrong.exit_code == .Some(17)
+            let missing = outbound_hook_execute(["${file}.missing.exe"], event, 2_000_000_000)
+            assert missing.state == "start_error"
+            let before = std.sys.Clock.now()
+            let slow = outbound_hook_execute([fixture, "sleep", "10000"], event, 150_000_000)
+            assert slow.state == "timed_out"
+            assert std.sys.Clock.now() - before < 3_000_000_000
+            return
+        }
+        // cmp consumes stdin to EOF and requires byte-for-byte equality.
+        let ok = outbound_hook_execute(["/usr/bin/cmp", "-s", file.clone(), "-"], event, 2_000_000_000)
+        assert ok.state == "ok"
+        assert ok.exit_code == .Some(0)
+        let wrong = outbound_hook_execute(["/usr/bin/cmp", "-s", file.clone(), "-"], "{}", 2_000_000_000)
+        assert wrong.state == "exit_error"
+        assert wrong.exit_code == .Some(1)
+        let missing = outbound_hook_execute(["/no/such/executable/crypt-hook-fixture"], event, 2_000_000_000)
+        assert missing.state == "start_error"
+        assert missing.error.len() > 0
+        let before = std.sys.Clock.now()
+        let slow = outbound_hook_execute(["/bin/sleep", "10"], event, 150_000_000)
+        assert slow.state == "timed_out"
+        assert std.sys.Clock.now() - before < 3_000_000_000
+    }
+}
+
+test "outbound command hooks refuse unsafe program names and stop before launch" {
+    provide { std.sys.Host, NativeOutboundHookProcess } {
+        assert !outbound_hook_program_ok("cat")
+        assert !outbound_hook_program_ok("../cat")
+        let bad = outbound_hook_execute(["relative"], "{}", 1_000_000_000)
+        assert bad.state == "start_error"
+        let stop = std.sync.Channel.new<u8>(1)
+        stop.close()
+        defer { let _ = std.sync.Channel.into_vec(move stop) }
+        let canceled = outbound_hook_execute_until(["/bin/true"], "{}", 1_000_000_000, stop)
+        assert canceled.state == "cancelled"
+    }
+}

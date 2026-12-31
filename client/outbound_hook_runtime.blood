@@ -1,0 +1,503 @@
+/// Outbound command hooks read the durable unread-inbox arrival feed. Their cursor
+/// and receipts live in a separate database, so no child process owns the mail store.
+namespace crypt
+
+const OH_STATE_FILE: str = "command-hooks.sqlite3"
+const OH_TIMEOUT_NS: u64 = 15_000_000_000
+const OH_POLL_NS: i64 = 250_000_000
+
+pub struct OutboundArrival {
+    seq: i64 = 0
+    account: str = ""
+    conversation: str = ""
+    message: str = ""
+    time_ms: i64 = 0
+}
+
+fn oh_watermark(mut db: sqlite.Db) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.get_int(mut db, "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='arrivals'),0)", [])?
+}
+
+fn oh_next(mut db: sqlite.Db, after: i64, end: i64, account: str) -> Option<OutboundArrival>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT a.seq,m.account,m.thread,m.id,a.arrived_ms
+        FROM arrivals a JOIN messages m ON m.rid=a.rid JOIN remotes r ON r.account=m.account
+        WHERE a.seq>?1 AND a.seq<=?2 AND (?3='' OR m.account=?3)
+        ORDER BY a.seq LIMIT 1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, after)?
+    st.bind_int(2, end)?
+    st.bind_text(3, account)?
+    if !st.step()? { return .None }
+    .Some(OutboundArrival { seq: st.int(0)?, account: st.text(1)?, conversation: st.text(2)?, message: st.text(3)?, time_ms: st.int(4)? })
+}
+
+pub fn outbound_hook_event(event: OutboundArrival, is_test: bool) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("event", "mail.arrived")
+    out.field_text("account", event.account)
+    out.field_text("conversation", event.conversation)
+    out.field_text("message", event.message)
+    out.field_int("time_ms", event.time_ms)
+    out.field_bool("test", is_test)
+    out.end_obj()
+    out.finish()
+}
+
+fn oh_init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS hook_cursor(name TEXT PRIMARY KEY, digest TEXT NOT NULL, seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS hook_run(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+            seq INTEGER NOT NULL, at_ms INTEGER NOT NULL, state TEXT NOT NULL, exit_code INTEGER, error TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS hook_run_name ON hook_run(name,id);
+        CREATE TABLE IF NOT EXISTS managed_hook(revision INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL,
+            name TEXT NOT NULL, definition TEXT NOT NULL, UNIQUE(owner,name));
+        CREATE TABLE IF NOT EXISTS managed_test(revision INTEGER PRIMARY KEY);")?
+}
+
+fn oh_key(hook: OutboundHook) -> str {
+    // JSON tuple is injective even when names contain punctuation.
+    let tuple: Vec<str> = [hook.by.clone(), hook.name.clone()]
+    std.json.encode(tuple)
+}
+
+fn oh_digest(hook: OutboundHook) -> str {
+    let out = post.Out.new()
+    out.list()
+    out.text(hook.name)
+    out.text(hook.by)
+    out.int(hook.revision)
+    out.text(hook.account)
+    for arg in hook.argv { out.text(arg) }
+    out.end_list()
+    post.sha256_hex(std.bytes.of_str(out.finish()))
+}
+
+/// A new or edited definition begins at the current high-water mark, never at
+/// the first stored message. An unchanged definition keeps its durable cursor.
+fn oh_reconcile(mut state: sqlite.Db, hooks: Vec<OutboundHook>, high: i64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let names = post.Out.new()
+    names.list()
+    for hook in hooks { names.text(oh_key(hook)) }
+    names.end_list()
+    state.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try state.exec("ROLLBACK") }
+    post.exec(mut state, "DELETE FROM hook_cursor WHERE name NOT IN (SELECT value FROM json_each(?1))", [.Text(names.finish())])?
+    for hook in hooks {
+        post.exec(mut state, "INSERT INTO hook_cursor(name,digest,seq) VALUES(?1,?2,?3)
+            ON CONFLICT(name) DO UPDATE SET digest=excluded.digest,seq=excluded.seq WHERE digest!=excluded.digest OR seq>excluded.seq",
+            [.Text(oh_key(hook)), .Text(oh_digest(hook)), .Int(high)])?
+    }
+    state.exec("COMMIT")?
+}
+
+fn oh_cursor(mut state: sqlite.Db, hook: OutboundHook) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.get_int(mut state, "SELECT seq FROM hook_cursor WHERE name=?1 AND digest=?2", [.Text(oh_key(hook)), .Text(oh_digest(hook))])?
+}
+
+fn oh_advance(mut state: sqlite.Db, hook: OutboundHook, high: i64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.exec(mut state, "UPDATE hook_cursor SET seq=max(seq,?3) WHERE name=?1 AND digest=?2",
+        [.Text(oh_key(hook)), .Text(oh_digest(hook)), .Int(high)])?
+}
+
+/// Commit claim and cursor together before spawning. A crash may lose a run, but
+/// a command that might have started is never automatically repeated.
+fn oh_claim(mut state: sqlite.Db, hook: OutboundHook, event: OutboundArrival, now_ms: u64) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    state.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try state.exec("ROLLBACK") }
+    post.exec(mut state, "UPDATE hook_cursor SET seq=?3 WHERE name=?1 AND digest=?2 AND seq<?3",
+        [.Text(oh_key(hook)), .Text(oh_digest(hook)), .Int(event.seq)])?
+    if state.changes() == 0 { state.exec("COMMIT")?; return 0 }
+    post.exec(mut state, "INSERT INTO hook_run(name,seq,at_ms,state,error) VALUES(?1,?2,?3,'uncertain','interrupted before result')",
+        [.Text(if hook.by == "" { hook.name.clone() } else { oh_key(hook) }), .Int(event.seq), .UInt(now_ms)])?
+    let id = post.get_int(mut state, "SELECT last_insert_rowid()", [])?
+    state.exec("COMMIT")?
+    id
+}
+
+fn oh_finish(mut state: sqlite.Db, id: i64, result: OutboundHookResult)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let code = if result.exit_code is .Some(n) { sqlite.Value.Int(n) } else { sqlite.Value.Null }
+    post.exec(mut state, "UPDATE hook_run SET state=?2,exit_code=?3,error=?4 WHERE id=?1", [.Int(id), .Text(result.state.clone()), code, .Text(result.error.clone())])?
+    state.exec("DELETE FROM hook_run WHERE id NOT IN (SELECT id FROM hook_run ORDER BY id DESC LIMIT 200)")?
+}
+
+fn oh_report(mut state: sqlite.Db) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = state.prepare("SELECT name,at_ms,state,exit_code,error FROM hook_run ORDER BY id DESC LIMIT 200")?
+    defer { let _ = try st.close() }
+    let out = post.Out.new()
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.field_text("name", st.text(0)?)
+        out.field_int("time_ms", st.int(1)?)
+        out.field_text("state", st.text(2)?)
+        if st.is_null(3)? { out.field_null("exit_code") } else { out.field_int("exit_code", st.int(3)?) }
+        out.field_text("error", st.text(4)?)
+        out.end_obj()
+    }
+    out.end_list()
+    out.finish()
+}
+
+/// Snapshot activation while the owner has not started sync. Missing databases
+/// are necessarily empty. On an unreadable database fail closed (no hooks).
+fn oh_start_watermark(path: str) -> Option<i64> needs { sqlite.SqliteSys, std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch { _ => return .None }
+    if !present { return .Some(0) }
+    try {
+        let db = sqlite.Db.open_readonly(path)?
+        defer { sqlite.Db.close(move db) ?? () }
+        if !post.has_row(mut db, "SELECT 1 FROM sqlite_master WHERE name='arrivals'", [])? { return .Some(0) }
+        .Some(oh_watermark(mut db)?)
+    } catch { _ => .None }
+}
+
+/// Prepared once before mail owners can ingest new messages. No config, no state
+/// file and no worker: ordinary profiles keep their current behavior.
+pub fn outbound_hook_prepare(path: str, profile: str) -> Result<bool, str>
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Fs } {
+    if profile == "" || path == ":memory:" { return .Ok(false) }
+    let loaded = outbound_hook_config_load_full(profile)
+    let state_path = "${profile}/${OH_STATE_FILE}"
+    let config = match loaded { .Ok(items) => items.clone(), .Err(_) => OutboundHookConfig {} }
+    let hooks = config.hooks.clone()
+    let existing = std.sys.Fs.exists(state_path) catch { _ => return .Err("Command hooks: state file is unavailable") }
+    if hooks.len() == 0 && config.allow_managed.len() == 0 && !existing {
+        if loaded is .Err(reason) { return .Err(reason) }
+        return .Ok(false)
+    }
+    if NativeKeychain.hook_state_secure(profile) != KC_OK { return .Err("Command hooks: profile or state is not owner-private") }
+    let .Some(high) = oh_start_watermark(path) else { return .Err("Command hooks: mail database is unavailable; no hooks run") }
+    try {
+        let state = sqlite.Db.open(state_path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move state) ?? () }
+        oh_init(mut state)?
+        // Sample runs are deliberately ephemeral: queued requests never survive an app restart.
+        state.exec("DELETE FROM managed_test")?
+        let effective = oh_effective(mut state, profile, config)?
+        oh_reconcile(mut state, effective, high)?
+    } catch { _ => return .Err("Command hooks: could not initialize private state; no hooks run") }
+    if loaded is .Err(reason) { return .Err(reason) }
+    .Ok(hooks.len() > 0 || config.allow_managed.len() > 0)
+}
+
+pub fn outbound_hook_warning(reason: str, notices: std.sync.Sink<MailEvent>, host: u64) needs { std.sys.Stdio, MailWake } {
+    std.sys.Stdio.eprintln("Command hooks: ${reason}")
+    if host != 0 {
+        let out = post.Out.new()
+        out.obj()
+        out.field_text("type", "outbound_hook_warning")
+        out.field_text("message", "Command hooks disabled: check hooks.json or inboxctl command-hooks status.")
+        out.end_obj()
+        if notices.try_send(.Notice { frame: out.finish() }) is .Ok(_) {
+            let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+        }
+    }
+}
+
+/// Worker uses its own read-only mail connection and separate journal connection.
+/// No transaction, mail lock or owner channel is held while a child is active.
+pub fn outbound_hook_loop(path: str, profile: str, stop: std.sync.Channel<u8>, notices: std.sync.Sink<MailEvent>, host: u64)
+    needs { NativeOutboundHookProcess, NativeKeychain, sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, MailWake } {
+    if NativeKeychain.hook_state_secure(profile) != KC_OK { outbound_hook_warning("profile or state is not owner-private", notices, host); return }
+    let state = try { sqlite.Db.open("${profile}/${OH_STATE_FILE}", .ReadWrite { create: false })? } catch { _ => return }
+    defer { sqlite.Db.close(move state) ?? () }
+    let last_error = ""
+    while !stop.is_closed() {
+        if NativeKeychain.hook_state_secure(profile) != KC_OK { outbound_hook_warning("profile or state is not owner-private", notices, host); return }
+        let failed = try {
+            let mail = sqlite.Db.open_readonly(path)?
+            defer { sqlite.Db.close(move mail) ?? () }
+            let hooks = match outbound_hook_config_load_full(profile) {
+                .Ok(items) => { last_error = ""; oh_effective(mut state, profile, items)? }
+                .Err(reason) => {
+                    if reason != last_error { outbound_hook_warning(reason, notices, host); last_error = reason.clone() }
+                    state.exec("DELETE FROM managed_test")?
+                    []
+                }
+            }
+            // Capture the current feed only after loading a new definition:
+            // arrivals before that activation must not be replayed.
+            let high = oh_watermark(mut mail)?
+            oh_reconcile(mut state, hooks, high)?
+            for hook in hooks {
+                if stop.is_closed() { break }
+                // A definition revoked during a previous long run must not fire.
+                let .Ok(current) = outbound_hook_config_load_full(profile) else { break }
+                if oh_effective(mut state, profile, current)? != hooks { break }
+                if hook.by != "" {
+                    let sample_id = oh_claim_sample(mut state, hook, wall_ms())?
+                    if sample_id > 0 {
+                        if oh_is_current(mut state, profile, hook) {
+                            let sample = OutboundArrival { account: if hook.account != "" { hook.account.clone() } else { "sample" }, conversation: "sample-conversation", message: "sample-message", time_ms: wall_ms().to_i64() }
+                            oh_finish(mut state, sample_id, outbound_hook_execute_until(hook.argv, outbound_hook_event(sample, true), OH_TIMEOUT_NS, stop))?
+                        } else { oh_finish(mut state, sample_id, OutboundHookResult { state: "cancelled", error: "hook permission or definition changed" })? }
+                    }
+                }
+                let cursor = oh_cursor(mut state, hook)?
+                if oh_next(mut mail, cursor, high, hook.account)? is .Some(event) {
+                    let id = oh_claim(mut state, hook, event, wall_ms())?
+                    if id > 0 {
+                        let result = if oh_is_current(mut state, profile, hook) { outbound_hook_execute_until(hook.argv, outbound_hook_event(event, false), OH_TIMEOUT_NS, stop) } else { OutboundHookResult { state: "cancelled", error: "hook permission or definition changed" } }
+                        oh_finish(mut state, id, result)?
+                    }
+                } else { oh_advance(mut state, hook, high)? }
+            }
+            false
+        } catch { _ => true }
+        if failed && last_error != "Command hooks: state or mail read failed" {
+            last_error = "Command hooks: state or mail read failed"
+            outbound_hook_warning(last_error, notices, host)
+        }
+        if !stop.is_closed() { std.sys.Clock.sleep(std.time.Duration { ns: OH_POLL_NS }) }
+    }
+}
+
+/// Owner-local CLI. Managed test requests are handled by the worker, not inline.
+pub fn outbound_hook_cli(profile: str, args: Vec<str>) -> u8
+    needs { NativeOutboundHookProcess, NativeKeychain, sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let config = match outbound_hook_config_load_full(profile) { .Ok(items) => items, .Err(reason) => { std.sys.Stdio.eprintln(reason); return 1 } }
+    let hooks = config.hooks.clone()
+    if args.len() == 1 && args[0] == "status" {
+        let out = post.Out.new()
+        out.obj()
+        out.key("hooks")
+        out.list()
+        for hook in hooks { out.text(hook.name) }
+        out.end_list()
+        out.key("managed_hooks")
+        let managed = "[]"
+        let runs = "[]"
+        let path = "${profile}/${OH_STATE_FILE}"
+        let exists = std.sys.Fs.exists(path) catch { _ => { std.sys.Stdio.eprintln("Command hooks: state file is unavailable"); return 1 } }
+        if exists {
+            if NativeKeychain.hook_state_secure(profile) != KC_OK { std.sys.Stdio.eprintln("Command hooks: profile or state is not owner-private"); return 1 }
+            runs = try {
+                let db = sqlite.Db.open_readonly(path)?
+                defer { sqlite.Db.close(move db) ?? () }
+                let names = post.Out.new()
+                names.list()
+                for hook in oh_managed_rows(mut db, profile, config)? { names.obj(); names.field_text("client", hook.by); names.field_text("name",hook.name); names.end_obj() }
+                names.end_list()
+                managed = names.finish()
+                oh_report(mut db)?
+            } catch { _ => { std.sys.Stdio.eprintln("Command hooks: could not read run history"); return 1 } }
+        }
+        out.raw(managed)
+        out.key("runs")
+        out.raw(runs)
+        out.end_obj()
+        let _ = try std.sys.Stdio.write_out("${out.finish()}\n")
+        return 0
+    }
+    if args.len() == 2 && args[0] == "test" {
+        for hook in hooks {
+            if hook.name != args[1] { continue }
+            let event = outbound_hook_event(OutboundArrival { account: if hook.account != "" { hook.account.clone() } else { "sample" }, conversation: "sample-conversation", message: "sample-message", time_ms: wall_ms().to_i64() }, true)
+            let result = outbound_hook_execute(hook.argv, event, OH_TIMEOUT_NS)
+            let out = post.Out.new()
+            out.obj()
+            out.field_text("state", result.state)
+            out.field_text("error", result.error)
+            if result.exit_code is .Some(n) { out.field_int("exit_code", n) } else { out.field_null("exit_code") }
+            out.key("event")
+            out.raw(event)
+            out.end_obj()
+            let _ = try std.sys.Stdio.write_out("${out.finish()}\n")
+            return if result.state == "ok" { 0 } else { 1 }
+        }
+        std.sys.Stdio.eprintln("No such command hook")
+        return 1
+    }
+    std.sys.Stdio.eprintln("usage: inboxctl command-hooks status | test NAME")
+    2
+}
+
+/// The owner's private hooks.json must explicitly opt a client into command
+/// execution, separately from Manage (which previously allowed settings only).
+fn oh_managed_policy(profile: str, owner: str, config: OutboundHookConfig) -> Option<AgentPolicy> needs { std.sys.Fs } {
+    if !agent_valid_id(owner) || !config.allow_managed.contains(owner) { return .None }
+    let p = agent_get(profile, owner)
+    if p.id != owner || !p.allow_manage { return .None }
+    .Some(p)
+}
+
+fn oh_definition(hook: OutboundHook) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("name", hook.name)
+    if hook.account != "" {
+        out.key("when"); out.obj(); out.field_text("account", hook.account); out.end_obj()
+    }
+    out.key("run"); out.obj(); out.field_raw("command", std.json.encode(hook.argv)); out.end_obj()
+    out.end_obj()
+    out.finish()
+}
+
+fn oh_managed_rows(mut state: sqlite.Db, profile: str, config: OutboundHookConfig) -> Vec<OutboundHook>
+    needs { std.sys.Fs, sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let out: Vec<OutboundHook> = []
+    let st = state.prepare("SELECT owner,name,definition,revision FROM managed_hook ORDER BY revision LIMIT 16")?
+    defer { let _ = try st.close() }
+    while st.step()? {
+        let owner = st.text(0)?
+        let .Some(policy) = oh_managed_policy(profile, owner, config) else { continue }
+        let .Ok(hook) = outbound_hook_definition_parse(json_value(st.text(2)?)) else { continue }
+        if hook.name != st.text(1)? || !agent_scope_allows_account(policy, hook.account) { continue }
+        hook.by = owner
+        hook.revision = st.int(3)?
+        out.push(hook)
+    }
+    out
+}
+
+fn oh_effective(mut state: sqlite.Db, profile: str, config: OutboundHookConfig) -> Vec<OutboundHook>
+    needs { std.sys.Fs, sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let hooks = config.hooks.clone()
+    state.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try state.exec("ROLLBACK") }
+    let managed = oh_managed_rows(mut state, profile, config)?
+    let revisions = post.Out.new()
+    revisions.list()
+    for hook in managed { revisions.int(hook.revision); hooks.push(hook.clone()) }
+    revisions.end_list()
+    // Never replay queued samples from a removed/revoked/invalid definition.
+    post.exec(mut state, "DELETE FROM managed_test WHERE revision NOT IN (SELECT value FROM json_each(?1))", [.Text(revisions.finish())])?
+    state.exec("COMMIT")?
+    hooks
+}
+
+fn oh_is_current(mut state: sqlite.Db, profile: str, hook: OutboundHook) -> bool
+    needs { NativeKeychain, std.sys.Fs, sqlite.SqliteSys } {
+    if NativeKeychain.hook_state_secure(profile) != KC_OK { return false }
+    let .Ok(config) = outbound_hook_config_load_full(profile) else { return false }
+    if hook.by == "" { return config.hooks.contains(hook) }
+    let managed = try { oh_managed_rows(mut state, profile, config)? } catch { _ => return false }
+    managed.contains(hook)
+}
+
+fn oh_claim_sample(mut state: sqlite.Db, hook: OutboundHook, now_ms: u64) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    state.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try state.exec("ROLLBACK") }
+    post.exec(mut state, "DELETE FROM managed_test WHERE revision=?1", [.Int(hook.revision)])?
+    if state.changes() == 0 { state.exec("COMMIT")?; return 0 }
+    post.exec(mut state, "INSERT INTO hook_run(name,seq,at_ms,state,error) VALUES(?1,0,?2,'uncertain','interrupted before result')", [.Text(oh_key(hook)), .UInt(now_ms)])?
+    let id = post.get_int(mut state, "SELECT last_insert_rowid()", [])?
+    state.exec("COMMIT")?
+    id
+}
+
+fn oh_mcp_policy(cfg: McpConfig) -> Result<AgentPolicy,str> needs { NativeKeychain, std.sys.Fs } {
+    if cfg.demo || cfg.read_only || cfg.profile_dir == "" { return .Err("Command hooks require a writable local profile") }
+    let .Ok(config) = outbound_hook_config_load_full(cfg.profile_dir) else { return .Err("Owner command hook configuration is invalid") }
+    if !config.allow_managed.contains(cfg.client_id) { return .Err("Explicit owner opt-in required") }
+    // Check existing grant first to avoid creating state for an unauthorized caller.
+    if !(oh_managed_policy(cfg.profile_dir, cfg.client_id, config) is .Some(_)) { return .Err("Manage required") }
+    if NativeKeychain.hook_state_secure(cfg.profile_dir) != KC_OK { return .Err("Command hooks: profile or state is not owner-private") }
+    let .Some(policy) = oh_managed_policy(cfg.profile_dir, cfg.client_id, config) else { return .Err("Command hooks require Manage and explicit owner opt-in in hooks.json") }
+    .Ok(policy)
+}
+
+fn oh_confirmation(args: std.json.Value) -> bool {
+    field(args, "confirm") is .Bool { value: true }
+}
+
+pub fn outbound_hook_managed_upsert(cfg: McpConfig, args: std.json.Value) -> Result<str,str>
+    needs { NativeKeychain, std.sys.Fs, sqlite.SqliteSys, std.sys.Clock } {
+    if !mcpc_only(args, ["hook", "confirm"]) || !oh_confirmation(args) { return .Err("Explicit confirmation and a hook are required") }
+    let .Ok(policy) = oh_mcp_policy(cfg) else { return .Err("Command hook permission denied") }
+    let .Ok(hook) = outbound_hook_definition_parse(field(args, "hook")) else { return .Err("Invalid command hook definition") }
+    if !agent_scope_allows_account(policy, hook.account) { return .Err("Hook account is outside the client scope") }
+    try {
+        let db = sqlite.Db.open("${cfg.profile_dir}/${OH_STATE_FILE}", .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move db) ?? () }
+        oh_init(mut db)?
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { let _ = try db.exec("ROLLBACK") }
+        if !(oh_mcp_policy(cfg) is .Ok(current) && agent_scope_allows_account(current, hook.account)) { db.exec("ROLLBACK")?; return .Err("Command hook permission changed") }
+        let own: Vec<sqlite.Value> = [.Text(policy.id.clone()), .Text(hook.name.clone())]
+        if post.get_int(mut db, "SELECT count(*) FROM managed_hook", [])? >= 16 && !post.has_row(mut db, "SELECT 1 FROM managed_hook WHERE owner=?1 AND name=?2", own)? {
+            db.exec("ROLLBACK")?; return .Err("Managed hook limit reached")
+        }
+        post.exec(mut db, "DELETE FROM managed_test WHERE revision IN (SELECT revision FROM managed_hook WHERE owner=?1 AND name=?2)", own)?
+        post.exec(mut db, "DELETE FROM managed_hook WHERE owner=?1 AND name=?2", own)?
+        post.exec(mut db, "INSERT INTO managed_hook(owner,name,definition) VALUES(?1,?2,?3)", [.Text(policy.id), .Text(hook.name.clone()), .Text(oh_definition(hook))])?
+        db.exec("COMMIT")?
+        .Ok("Command hook saved; activates at worker's current arrival watermark")
+    } catch { _ => .Err("Could not save managed command hook") }
+}
+
+fn oh_managed_named(mut db: sqlite.Db, profile: str, owner: str, name: str) -> Option<OutboundHook>
+    needs { NativeKeychain, std.sys.Fs, sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Ok(config) = outbound_hook_config_load_full(profile) else { return .None }
+    for hook in oh_managed_rows(mut db, profile, config)? {
+        if hook.by == owner && hook.name == name { return .Some(hook.clone()) }
+    }
+    .None
+}
+
+pub fn outbound_hook_managed_remove(cfg: McpConfig, args: std.json.Value) -> Result<str,str>
+    needs { NativeKeychain, std.sys.Fs, sqlite.SqliteSys, std.sys.Clock } {
+    if !mcpc_only(args, ["name", "confirm"]) || !oh_confirmation(args) { return .Err("Explicit confirmation and name required") }
+    let .Str { value: name } = field(args, "name") else { return .Err("Invalid hook name") }
+    let .Ok(policy) = oh_mcp_policy(cfg) else { return .Err("Command hook permission denied") }
+    try {
+        let db = sqlite.Db.open("${cfg.profile_dir}/${OH_STATE_FILE}", .ReadWrite { create: false })?
+        defer { sqlite.Db.close(move db) ?? () }
+        oh_init(mut db)?
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { let _ = try db.exec("ROLLBACK") }
+        if !(oh_mcp_policy(cfg) is .Ok(_)) { db.exec("ROLLBACK")?; return .Err("Command hook permission changed") }
+        let .Some(hook) = oh_managed_named(mut db, cfg.profile_dir, policy.id, name)? else { db.exec("ROLLBACK")?; return .Err("No such permitted managed hook") }
+        post.exec(mut db, "DELETE FROM managed_test WHERE revision=?1", [.Int(hook.revision)])?
+        post.exec(mut db, "DELETE FROM managed_hook WHERE revision=?1", [.Int(hook.revision)])?
+        db.exec("COMMIT")?
+        .Ok("Managed command hook removed")
+    } catch { _ => .Err("Could not remove managed command hook") }
+}
+
+pub fn outbound_hook_managed_list(cfg: McpConfig, args: std.json.Value) -> Result<str,str>
+    needs { NativeKeychain, std.sys.Fs, sqlite.SqliteSys, std.sys.Clock } {
+    if !mcpc_only(args, []) { return .Err("No arguments accepted") }
+    let .Ok(policy) = oh_mcp_policy(cfg) else { return .Err("Command hook permission denied") }
+    let .Ok(config) = outbound_hook_config_load_full(cfg.profile_dir) else { return .Err("Invalid owner configuration") }
+    let out = post.Out.new()
+    out.list()
+    let path = "${cfg.profile_dir}/${OH_STATE_FILE}"
+    if !(std.sys.Fs.exists(path) ?? false) { out.end_list(); return .Ok(out.finish()) }
+    try {
+        let db = sqlite.Db.open_readonly(path)?
+        defer { sqlite.Db.close(move db) ?? () }
+        if !post.has_row(mut db, "SELECT 1 FROM sqlite_master WHERE name='managed_hook'", [])? { out.end_list(); return .Ok(out.finish()) }
+        for hook in oh_managed_rows(mut db, cfg.profile_dir, config)? {
+            if hook.by != policy.id { continue }
+            out.obj(); out.field_text("name", hook.name); out.field_text("account", hook.account); out.end_obj()
+        }
+        out.end_list()
+        .Ok(out.finish())
+    } catch { _ => .Err("Could not read managed command hooks") }
+}
+
+pub fn outbound_hook_managed_test(cfg: McpConfig, args: std.json.Value) -> Result<str,str>
+    needs { NativeKeychain, std.sys.Fs, sqlite.SqliteSys, std.sys.Clock } {
+    if !mcpc_only(args, ["name", "confirm"]) || !oh_confirmation(args) { return .Err("Explicit confirmation and name required") }
+    let .Str { value: name } = field(args, "name") else { return .Err("Invalid hook name") }
+    let .Ok(policy) = oh_mcp_policy(cfg) else { return .Err("Command hook permission denied") }
+    try {
+        let db = sqlite.Db.open("${cfg.profile_dir}/${OH_STATE_FILE}", .ReadWrite { create: false })?
+        defer { sqlite.Db.close(move db) ?? () }
+        oh_init(mut db)?
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { let _ = try db.exec("ROLLBACK") }
+        if !(oh_mcp_policy(cfg) is .Ok(_)) { db.exec("ROLLBACK")?; return .Err("Command hook permission changed") }
+        let .Some(hook) = oh_managed_named(mut db, cfg.profile_dir, policy.id, name)? else { db.exec("ROLLBACK")?; return .Err("No such permitted managed hook") }
+        post.exec(mut db, "INSERT OR IGNORE INTO managed_test(revision) VALUES(?1)", [.Int(hook.revision)])?
+        db.exec("COMMIT")?
+        .Ok("Synthetic hook test queued for the local worker; inspect command-hooks status for result")
+    } catch { _ => .Err("Could not queue managed command hook test") }
+}

@@ -251,7 +251,7 @@ priv fn mcp_send(proto: McpProto, id_json: str, move reply: McpReply) -> bool ne
 /// Checks the call before handing its arguments to the tool. A successful answer is
 /// given twice, as text and as the object itself, only if both fit on one line.
 priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, params: std.json.Value, mut lost: bool) -> McpReply
-    needs { NativeKeychain, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
     let .Str { value: name } = field(params, "name") else { return .Err { code: -32602, message: "Missing tool name" } }
     if !mcp_only(params, ["name", "arguments", "_meta"]) { return .Err { code: -32602, message: "Invalid params" } }
     let arguments = if mcp_has(params, "arguments") { field(params, "arguments") } else { json_value("{}") }
@@ -270,7 +270,7 @@ priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg
 
 priv fn mcp_dispatch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig,
     proto: McpProto, can_wait: bool, id_json: str, method: str, params: std.json.Value, mut w: McpWire, mut lost: bool) -> McpReply
-    needs { NativeKeychain, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
     match method {
         "server/discover" => {
             if !cfg.read_only { agent_touch(cfg.profile_dir, cfg.client_id, wall_ms()) }
@@ -341,7 +341,7 @@ priv fn mcp_dispatch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, c
 /// Handles one line before reading the next. Only a sound envelope without an id
 /// is a notification; its parameters can never prompt an answer.
 priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, can_wait: bool, mut w: McpWire, mut lost: bool, line: McpLine) -> bool
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
     if line.over { return mcp_error("null", -32600, "Invalid request") }
     let raw = line.text.view_of()
     let end = raw.len
@@ -550,7 +550,7 @@ priv fn mcp_asks_mail(line: McpLine) -> bool {
 /// Answers a client from an open mailbox: until the client leaves, the mailbox's owner does, or nothing was asked for
 /// `lend_ms`. Polls subscribed `inbox://events` and open event streams between reads, and every 500 ms where stdin can be waited for.
 pub fn mcp_serve_wire(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> McpEnd
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
     let idle: u64 = 0
     loop {
         while w.lines.len() > 0 {
@@ -590,7 +590,7 @@ pub fn mcp_serve_wire(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, 
 /// Listens to a client while no mailbox is open, answering what needs none. True once something asks for mail, or
 /// when the client follows events and `wake` says that Crypt runs again.
 pub fn mcp_listen(cfg: McpConfig, mut w: McpWire, profile: str) -> Result<bool, McpEnd>
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net } {
     let commands = std.sync.Channel.new<Work>(1)
     let events = std.sync.Channel.new<MailEvent>(1)
     let tx = commands.sink()
@@ -642,12 +642,12 @@ pub fn mcp_unavailable(mut w: McpWire, sentence: str) -> bool needs { std.sys.St
 /// Serves one client from one mailbox for as long as both last. Returns 0 at end of input and 1 if a read, write or
 /// worker failed.
 pub fn mcp_serve_with(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig) -> u8
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
     let w = McpWire {}
     if mcp_serve_wire(tx, rx, cfg, mut w, .None) == McpEnd.Closed { 0 } else { 1 }
 }
 
 pub fn mcp_serve(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> u8
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
     mcp_serve_with(tx, rx, McpConfig { read_only: true })
 }

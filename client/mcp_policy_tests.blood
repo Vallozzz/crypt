@@ -171,17 +171,69 @@ test "agents.json fails closed on corrupt JSON or loose permissions without over
             let payload = std.bytes.of_str("{\"clients\":[{\"id\":\"opencode\",\"scope\":\"all\"}]}")
             let _ = try std.sys.Fs.write_all(fd, payload.view_of())
             let _ = try std.sys.Fs.close(move fd)
+            // A restrictive umask can turn open(0644) into 0600; make the
+            // negative fixture truly loose without changing the process umask.
+            let chmod = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "0644", path.clone()]))?
+            assert chmod.status is .Code { code: 0 }
             let loose = agent_get(dir, "opencode")
             assert scope_empty(loose.scope)
         }
     }
 }
 
+test "agent policy writer lock rejects contended touches and preserves revoked Manage" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("agent-write-lock")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let granted = AgentPolicy { id: "fixture", allow_manage: true, allow_send: true, scope: .Only { ids: ["a"] }, seen_ms: 1 }
+        let revoked = AgentPolicy { id: "fixture", scope: .Only { ids: ["b"] }, seen_ms: 2 }
+        assert agent_upsert(dir, granted.clone())
+        {
+            // Deterministically simulate another writer between its read and
+            // atomic rename. No sleep, scheduling race, or real profile.
+            let .Some(lock) = agents_write_lock(dir) else { assert false; return }
+            defer std.sys.Fs.close_quiet(move lock)
+            let blocked = agents_write_lock(dir)
+            match move blocked {
+                .Some(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+                .None => ()
+            }
+            let before = std.sys.Fs.read_text(agents_path(dir))?
+            agent_touch(dir, "fixture", 100_000)
+            agent_touch(dir, "not-yet-known", 100_000)
+            assert !agent_upsert(dir, revoked.clone())
+            assert !agent_forget(dir, "fixture")
+            assert !agents_save(dir, [revoked.clone()])
+            assert std.sys.Fs.read_text(agents_path(dir))? == before
+            // Complete the owner transaction while the lock is held.
+            assert agents_save_locked(dir, [revoked.clone()])
+        }
+        // A later connection must load the freshly revoked policy, not the
+        // earlier snapshot or a default grant.
+        agent_touch(dir, "fixture", 200_000)
+        let current = agent_get(dir, "fixture")
+        assert !current.allow_manage && !current.allow_send
+        assert current.scope == revoked.scope && current.seen_ms == 200_000
+        agent_touch(dir, "not-yet-known", 200_000)
+        assert !agent_get(dir, "not-yet-known").allow_manage
+        assert agent_forget(dir, "not-yet-known")
+        assert !agent_get(dir, "fixture").allow_manage
+        // An invalid sidecar cannot be silently replaced or bypassed.
+        let sidecar = "${agents_path(dir)}.lock"
+        let _ = std.sys.Fs.remove(sidecar)?
+        std.sys.Fs.create_dir_mode(sidecar, 448u32)?
+        let before = std.sys.Fs.read_text(agents_path(dir))?
+        agent_touch(dir, "fixture", 300_000)
+        assert !agent_upsert(dir, granted)
+        assert std.sys.Fs.read_text(agents_path(dir))? == before
+    }
+}
+
 test "mcp_catalog_list matches mcp_tool_tier, forward is destructive, and read_only exposes 6 base tools" {
-    provide { std.sys.Host, NativeKeychain } {
+    provide { std.sys.Host, NativeKeychain, sqlite.SqliteSys } {
         let all = json_value(mcp_catalog_list(McpConfig {}))
         let n = length(all)
-        assert n == 71
+        assert n == 75
         let seen: Vec<str> = []
         let fwd_destructive = false
         for i in 0..n {
@@ -224,6 +276,116 @@ test "mcp_catalog_list matches mcp_tool_tier, forward is destructive, and read_o
         tx.release()
         let _ = std.sync.Channel.into_vec(move cmds)
         let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "outbound command hooks catalog validates Manage and explicit confirmation before dispatch" {
+    provide { NativeKeychain, sqlite.SqliteSys, std.sys.Host } {
+        let dir = mcp_test_dir("hooks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let work = std.sync.Channel.new<Work>(1)
+        let results = std.sync.Channel.new<MailEvent>(1)
+        let tx = work.sink()
+        let cfg = McpConfig { profile_dir: dir.clone(), client_id: "fixture" }
+        let ro = McpConfig { profile_dir: dir.clone(), client_id: "fixture", read_only: true }
+        let names: Vec<str> = ["upsert_hook", "remove_hook", "test_hook", "list_hooks"]
+        for name in names {
+            assert mcp_tool_tier(name) == .Some(McpTier.Manage)
+            assert mcp_catalog_call(tx, results, cfg, name, json_value("{}")) is .Refused { .. }
+            assert mcp_catalog_call(tx, results, ro, name, json_value("{}")) is .Refused { .. }
+        }
+        let all = json_value(mcp_catalog_list(cfg))
+        let found: u64 = 0
+        for i in 0..length(all) {
+            let item = wire_at(all, i)
+            let name = wire_string(field(item, "name"))
+            if !names.contains(name) { continue }
+            found += 1
+            let schema = field(item, "inputSchema")
+            assert field(schema, "additionalProperties") is .Bool { value: false }
+            let props = field(schema, "properties")
+            if name != "list_hooks" {
+                assert field(field(props, "confirm"), "const") is .Bool { value: true }
+                let required = field(schema, "required")
+                assert length(required) == 2
+                assert wire_string(wire_at(required, 1)) == "confirm"
+            }
+        }
+        assert found == 4
+        assert agent_upsert(dir, AgentPolicy { id: "fixture", allow_manage: true })
+        for name in names {
+            assert mcp_catalog_call(tx, results, ro, name, json_value("{}")) is .Refused { .. }
+            assert mcp_catalog_call(tx, results, cfg, name, json_value("{\"unexpected\":true}")) is .Invalid { .. }
+            if name != "list_hooks" {
+                assert mcp_catalog_call(tx, results, cfg, name, json_value("{}")) is .Invalid { .. }
+                assert mcp_catalog_call(tx, results, cfg, name, json_value("{\"confirm\":false}")) is .Invalid { .. }
+                assert mcp_catalog_call(tx, results, cfg, name, json_value("{\"confirm\":true}")) is .Invalid { .. }
+            }
+        }
+        assert mcp_catalog_call(tx, results, cfg, "test_hook", json_value("{\"name\":\"fixture\",\"confirm\":true,\"confirm\":true}")) is .Invalid { .. }
+        assert mcp_catalog_call(tx, results, cfg, "set_hooks", json_value("{}")) is .Refused { .. }
+        assert work.len() == 0
+        tx.release()
+        work.close()
+        results.close()
+        let _ = std.sync.Channel.into_vec(move work)
+        let _ = std.sync.Channel.into_vec(move results)
+    }
+}
+
+test "outbound command hooks catalog registers lists queues and removes only opted-in scoped fixtures" {
+    provide { NativeKeychain, sqlite.SqliteSys, std.sys.Host } {
+        let dir = mcp_test_dir("managed-hooks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let work = std.sync.Channel.new<Work>(1)
+        let results = std.sync.Channel.new<MailEvent>(1)
+        let tx = work.sink()
+        let cfg = McpConfig { profile_dir: dir.clone(), client_id: "fixture" }
+        let other = McpConfig { profile_dir: dir.clone(), client_id: "other" }
+        let exe = if std.os.windows() { "C:\\Fixture\\not-executed.exe" } else { "/fixture/not-executed" }
+        let hook = "{\"name\":\"sample\",\"when\":{\"account\":\"account-a\"},\"run\":{\"command\":[${std.json.encode(exe)}]}}"
+        let add = json_value("{\"hook\":${hook},\"confirm\":true}")
+        let sample = json_value("{\"name\":\"sample\",\"confirm\":true}")
+        let empty = json_value("{}")
+        assert agent_upsert(dir, AgentPolicy { id: "fixture", allow_manage: true, scope: .Only { ids: ["account-a"] } })
+        assert agent_upsert(dir, AgentPolicy { id: "other", allow_manage: true })
+        // A Manage grant is insufficient until the local owner explicitly opts in.
+        assert mcp_catalog_call(tx, results, cfg, "upsert_hook", add) is .Refused { .. }
+        let path = "${dir}/${OUTBOUND_HOOK_FILE}"
+        assert NativeKeychain.file_write(path, "{\"hooks\":[],\"allow_managed\":[\"fixture\",\"other\"]}") == KC_OK
+        let absent = mcp_catalog_call(tx, results, cfg, "list_hooks", empty)
+        assert match absent { .Done { json } => length(field(json_value(json), "hooks")) == 0, _ => false }
+        let outside = json_value("{\"hook\":${hook.replace("account-a", "account-b")},\"confirm\":true}")
+        assert mcp_catalog_call(tx, results, cfg, "upsert_hook", outside) is .Refused { .. }
+        let registered = mcp_catalog_call(tx, results, cfg, "upsert_hook", add)
+        assert match registered { .Done { json } => wire_string(field(json_value(json), "message")).len() > 0, _ => false }
+        let listed = mcp_catalog_call(tx, results, cfg, "list_hooks", empty)
+        assert match listed {
+            .Done { json } => {
+                let items = field(json_value(json), "hooks")
+                length(items) == 1 && wire_string(field(wire_at(items, 0), "name")) == "sample"
+            }
+            _ => false
+        }
+        let not_theirs = mcp_catalog_call(tx, results, other, "list_hooks", empty)
+        assert match not_theirs { .Done { json } => length(field(json_value(json), "hooks")) == 0, _ => false }
+        assert mcp_catalog_call(tx, results, other, "test_hook", sample) is .Refused { .. }
+        assert mcp_catalog_call(tx, results, other, "remove_hook", sample) is .Refused { .. }
+        // No worker/process capability provided, no executable can be launched.
+        // Confirming a test queues a synthetic sample only.
+        let queued = mcp_catalog_call(tx, results, cfg, "test_hook", sample)
+        assert match queued { .Done { json } => wire_string(field(json_value(json), "message")).contains("queued"), _ => false }
+        let removed = mcp_catalog_call(tx, results, cfg, "remove_hook", sample)
+        assert match removed { .Done { json } => wire_string(field(json_value(json), "message")).contains("removed"), _ => false }
+        assert mcp_catalog_call(tx, results, cfg, "test_hook", sample) is .Refused { .. }
+        let final_list = mcp_catalog_call(tx, results, cfg, "list_hooks", empty)
+        assert match final_list { .Done { json } => length(field(json_value(json), "hooks")) == 0, _ => false }
+        assert work.len() == 0
+        tx.release()
+        work.close()
+        results.close()
+        let _ = std.sync.Channel.into_vec(move work)
+        let _ = std.sync.Channel.into_vec(move results)
     }
 }
 

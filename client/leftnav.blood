@@ -49,6 +49,8 @@ pub enum NavAct {
     Show { on: bool }
     /// A label's chevron: the labels under the one with this id are shown, or put away.
     Fold { id: str }
+    /// Show or put away one account in the Folders sheet, without changing the mailbox.
+    FolderAccount { id: str }
     /// "More labels" and "Fewer labels".
     All
     /// A place's row pressed beside a message being written: the message is put away as Escape
@@ -167,6 +169,7 @@ pub fn leftnav_reduce(mut s: Shell, act: NavAct) -> Cmd<Act> {
         }
         .Show { on } => leftnav_show(mut s, on)
         .Fold { id } => leftnav_fold(mut s, id)
+        .FolderAccount { id } => folders_account_fold(mut s, id)
         .All => { s.prefs.sidebar_all = !s.prefs.sidebar_all }
         .Go { index } => {
             if index >= s.dir.places.len() { return Cmd<Act>.None }
@@ -200,6 +203,26 @@ fn leftnav_fold(mut s: Shell, id: str) {
     // The oldest gives its place up: a settings file never grows by a label opened long ago.
     if s.prefs.sidebar_open.len() >= NAV_OPEN_MAX { let _ = s.prefs.sidebar_open.remove(0) ?? "" }
     s.prefs.sidebar_open.push(id.clone())
+}
+
+/// The sheet's groups are independent from the persistent sidebar's expanded labels.
+fn folders_account_fold(mut s: Shell, id: str) {
+    if id == "" || id.len() > NAV_ID_MAX { return }
+    let known = false
+    for a in s.dir.accounts { if a.id == id { known = true; break } }
+    if !known { return }
+    for i in 0..s.prefs.folders_collapsed.len() {
+        if s.prefs.folders_collapsed[i] == id {
+            let _ = s.prefs.folders_collapsed.remove(i) ?? ""
+            return
+        }
+    }
+    if s.prefs.folders_collapsed.len() >= NAV_OPEN_MAX { let _ = s.prefs.folders_collapsed.remove(0) ?? "" }
+    s.prefs.folders_collapsed.push(id.clone())
+}
+
+fn folders_account_open(s: Shell, account: str) -> bool {
+    !s.prefs.folders_collapsed.contains(account)
 }
 
 /// A row pressed beside a message being written: the message is put away as Escape puts it

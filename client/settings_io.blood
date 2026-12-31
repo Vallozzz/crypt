@@ -6,8 +6,9 @@ pub fn prefs_encode(p: Prefs) -> str {
     let split_inbox = if !p.split_inbox { ",\"split_inbox\":false" } else { "" }
     let empty_tabs = if p.show_empty_tabs { ",\"show_empty_tabs\":true" } else { "" }
     let adv_newer = if p.advance_newer { ",\"advance_newer\":true" } else { "" }
+    let folded_accounts = if p.folders_collapsed.len() > 0 { ",\"folders_collapsed\":${std.json.encode(p.folders_collapsed)}" } else { "" }
     let acct_labels = if p.show_account_labels { ",\"show_account_labels\":true" } else { "" }
-    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy}${split_inbox}${empty_tabs}${adv_newer}${acct_labels},\"layout\":${layout_id}${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
+    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy}${split_inbox}${empty_tabs}${adv_newer}${acct_labels}${folded_accounts},\"layout\":${layout_id}${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
 }
 
 pub fn prefs_decode_value(mut p: Prefs, v: std.json.Value) {
@@ -23,6 +24,14 @@ pub fn prefs_decode_value(mut p: Prefs, v: std.json.Value) {
     appearance_load(mut p, v)
     text_size_load(mut p, v)
     leftnav_load(mut p, v)
+    p.folders_collapsed.clear()
+    let collapsed = field(v, "folders_collapsed")
+    for i in 0..length(collapsed) {
+        if p.folders_collapsed.len() >= NAV_OPEN_MAX { break }
+        let id = wire_string(wire_at(collapsed, i))
+        if id == "" || id.len() > NAV_ID_MAX || p.folders_collapsed.contains(id) { continue }
+        p.folders_collapsed.push(move id)
+    }
     if field(v, "layout") is .Str { value } {
         if ui_from_id(value) is .Some(which) { p.layout = which }
     }

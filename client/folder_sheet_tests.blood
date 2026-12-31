@@ -1,0 +1,80 @@
+namespace crypt
+
+struct FolderSheetApp {
+    s: Shell = Shell {}
+}
+
+impl ui.App<Act> for FolderSheetApp {
+    fn draw(a: FolderSheetApp, mut v: ui.View<Act>) { ui_draw(a.s, mut v) }
+    fn on(mut a: FolderSheetApp, msg: Act, mut cmds: ui.Cmds<Act>) {
+        if move reduce(mut a.s, msg) is .One { effect } { cmds.push(move effect) }
+    }
+}
+
+fn fsheet_has_text(w: ui.Scene<Act>, want: str) -> bool {
+    for i in 0..w.slab.v.decl.id.len() {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Text && tm_node_text(w, i) == want { return true }
+    }
+    false
+}
+
+fn fsheet_sample() -> FolderSheetApp {
+    let a = FolderSheetApp {}
+    a.s.vw = 820.0
+    a.s.vh = 720.0
+    a.s.dir.loaded = true
+    a.s.dir.accounts = [Account { id: "a", name: "Work" }, Account { id: "b", name: "Personal" }]
+    a.s.dir.places = [
+        Place { id: "@inboxes", name: "Unified inbox", unified: true, role: "inbox" },
+        Place { id: "a:inbox", account: "a", name: "Work inbox", role: "inbox" },
+        Place { id: "a:sent", account: "a", name: "Work sent", role: "sent" },
+        Place { id: "b:inbox", account: "b", name: "Personal inbox", role: "inbox" },
+        Place { id: "b:sent", account: "b", name: "Personal sent", role: "sent" },
+    ]
+    a.s.list.scope = "@inboxes"
+    a.s.folders_open = true
+    a
+}
+
+test "Folders sheet independent accounts render only expanded group rows, without changing scope (#111)" {
+    let a = fsheet_sample()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Act>(NODE_CAP, a.s.vw, a.s.vh)
+    w.prefer(.Instant)
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Work sent")
+    assert fsheet_has_text(w, "Personal sent")
+    assert fsheet_has_text(w, "Unified inbox")
+
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "a" } })
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert !fsheet_has_text(w, "Work sent")
+    assert fsheet_has_text(w, "Personal sent")
+    assert fsheet_has_text(w, "Unified inbox")
+    assert fsheet_has_text(w, "Work")
+    assert a.s.list.scope == "@inboxes" && a.s.folders_open
+    assert a.s.dir.places.len() == 5 && a.s.prefs.sidebar_open.len() == 0
+
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "b" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "a" } })
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Work sent")
+    assert !fsheet_has_text(w, "Personal sent")
+    assert fsheet_has_text(w, "Personal")
+}
+
+test "Folders sheet fold choices round trip by id and reject malformed preferences (#111)" {
+    let a = fsheet_sample()
+    assert !prefs_encode(a.s.prefs).contains("folders_collapsed")
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "a" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "unknown" } })
+    let restored = Prefs {}
+    prefs_decode_value(mut restored, json_value(prefs_encode(a.s.prefs)))
+    assert restored.folders_collapsed.len() == 1 && restored.folders_collapsed[0] == "a"
+    a.s.prefs = restored
+    assert !folders_account_open(a.s, "a") && folders_account_open(a.s, "b")
+    prefs_decode_value(mut a.s.prefs, json_value("{\"folders_collapsed\":[\"b\",42,\"\",\"b\"]}"))
+    assert a.s.prefs.folders_collapsed.len() == 1 && a.s.prefs.folders_collapsed[0] == "b"
+}

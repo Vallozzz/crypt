@@ -158,7 +158,9 @@ fn imap_draft(mut link: provider.ImapLink, job: post.DraftJob, previous: Option<
                 size: copy.snapshot.size, hash: copy.snapshot.sha256.clone() }
         }
         .Changed => .Conflict { remote_at_ms: 0, other: "", server: "" }
-        .Gone => .Gone
+        // IMAP editors commonly APPEND a replacement UID and remove the old one.
+        // Missing the old copy is not authority to mark it explicitly discarded.
+        .Gone => .Conflict { remote_at_ms: 0, other: "", server: "" }
         .Unnamed | .Uncertain => .Uncertain
     }
 }
@@ -236,4 +238,49 @@ fn upload_draft(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, id: str,
         provider.ProviderError.Tls => post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
         _ => post.err_text(post.offline())
     }
+}
+
+/// Verify one known saved IMAP draft without fetching an untracked Drafts folder.
+/// The provider proves absence and stable candidate identity on the wire; the store
+/// then independently checks the selected target and local revision in a transaction.
+fn draft_replacement_mail(probe: post.ImapDraftProbe, uid: u32, move raw: provider.ImapRaw) -> Option<post.SyncMail> {
+    if !(raw.size is .Some(n) && n == raw.bytes.len()) || raw.bytes.len() == 0 { return .None }
+    let .Some(mid) = provider.mail_message_id(probe.mid) else { return .None }
+    let fields = letter.fields(raw.bytes)
+    // The parser bounds its field list, so a saturated list is not proof of uniqueness.
+    if fields.len() >= 1024 { return .None }
+    let count: u64 = 0
+    for field in fields {
+        if !field.name.eq_ignore_ascii_case("Message-ID") { continue }
+        count += 1
+        if count > 1 || !(provider.mail_message_id(field.value) is .Some(value) && value == mid) { return .None }
+    }
+    if count != 1 { return .None }
+    let .Some(decoded) = letter.decode(raw.bytes) else { return .None }
+    if decoded.truncated || decoded.id != mid { return .None }
+    for file in decoded.attachments { if file.damaged { return .None } }
+    let key = provider.imap_key(probe.place, probe.validity, uid)
+    let item = received(key, uid, "", move raw.bytes, raw.internal_ms ?? 0, raw.unread, raw.starred, [])
+    if item is .Mail { mail } { return .Some(mail) }
+    .None
+}
+
+pub fn reconcile_imap_draft(mut db: sqlite.Db, mut link: provider.ImapLink, probe: post.ImapDraftProbe, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let .Some(mid) = provider.mail_message_id(probe.mid) else { return false }
+    let place = provider.ImapPlace { mailbox: probe.remote.clone(), key: probe.place.clone(), validity: probe.validity }
+    let found = link.draft_replacement(place, probe.uid, mid, provider.IMAP_DRAFT_MAX)?
+    let proof: post.ImapDraftProof = match move found {
+        .Present | .Competing => return false
+        .Missing => .Missing
+        .Ambiguous => .Ambiguous
+        .Replacement { uid, raw } => {
+            match draft_replacement_mail(probe, uid, move raw) {
+                .Some(mail) => .Replacement { mail }
+                .None => .Ambiguous
+            }
+        }
+    }
+    post.imap_draft_reconcile(mut db, probe, proof, now_ms)?
 }

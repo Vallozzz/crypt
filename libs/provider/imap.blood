@@ -291,6 +291,13 @@ pub fn ImapSession.uid_search_query(mut s: ImapSession, epoch: ImapEpoch, within
     imapc_command(mut s, .Search, text)
 }
 
+/// Search the inverse of one validated Message-ID criterion in the selected epoch.
+fn ImapSession.uid_search_not_message_id(mut s: ImapSession, epoch: ImapEpoch, id: str) fails { ProviderError } {
+    imapc_uid(s, epoch)?
+    let criterion: str = imap_search_text(ImapQuery { message_id: id.clone() })?
+    imapc_command(mut s, .Search, "UID SEARCH NOT ${criterion}")
+}
+
 pub fn ImapSession.uid_fetch_flags(mut s: ImapSession, epoch: ImapEpoch, set: Vec<ImapRange>, changed_since: u64) fails { ProviderError } {
     let ids: str = imapc_set(s, epoch, set)?
     let text: str = "UID FETCH ${ids} (UID FLAGS)"
@@ -632,7 +639,21 @@ fn imapc_literal_due(s: ImapSession) -> bool {
     s.pending is .Some(cmd) && cmd.done.kind == .Append && cmd.awaiting_initial
 }
 
+fn imapc_tracks_mailbox(kind: ImapCommandKind) -> bool {
+    kind is .Search | .FetchFlags | .FetchRaw
+}
+
+fn imapc_read_code_changed(box_state: ImapMailbox, code: ImapCode) -> bool {
+    match code {
+        .UidValidity(v) => v != box_state.validity,
+        .UidNext(n) => box_state.uid_next != .Some(n),
+        .UidNotSticky => true,
+        _ => false,
+    }
+}
+
 fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { ProviderError } {
+    let original_exists: u32 = s.selected.exists
     if s.stage == .Greeting {
         imapc_welcome(mut s, response)?
         return
@@ -677,7 +698,7 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
             if !imapc_active(s, .Select) {
                 if s.stage == .Selected { s.selected.exists = n }
                 imapc_mark_idle_dirty(mut s)
-                return
+                if !(imapc_active(s, .Search) || imapc_active(s, .FetchFlags) || imapc_active(s, .FetchRaw)) { return }
             }
         },
         .Recent(n) => {
@@ -713,6 +734,9 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
     let limit: u64 = s.limits.max_rows
     match move response {
         .Tagged { status, code, text, .. } => {
+            if imapc_tracks_mailbox(cmd.done.kind) && imapc_read_code_changed(s.selected, code) {
+                cmd.done.search_mailbox_changed = true
+            }
             cmd.done.status = status
             // A MOVE may name its COPYUID in an untagged OK before the completion (RFC 6851).
             if cmd.done.kind == .Move {
@@ -736,6 +760,9 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
         },
         .Status { status, code, text } => {
             if cmd.done.kind == .Select { imapc_select_code(mut cmd.proposed, code) }
+            if imapc_tracks_mailbox(cmd.done.kind) && imapc_read_code_changed(s.selected, code) {
+                cmd.done.search_mailbox_changed = true
+            }
             if (status is .No | .Bad) && (imap_throttled(code, text) || imap_unavailable(code, text)) {
                 if !(cmd.done.fault is .Some(.Limit)) {
                     cmd.done.fault = .Some(imap_refusal(code, text))
@@ -747,8 +774,12 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
             }
         },
         .Exists(n) => {
-            cmd.proposed.exists = n
-            cmd.saw_exists = true
+            if imapc_tracks_mailbox(cmd.done.kind) {
+                if n != original_exists { cmd.done.search_mailbox_changed = true }
+            } else {
+                cmd.proposed.exists = n
+                cmd.saw_exists = true
+            }
         },
         .Search { tag, ids } => {
             if tag is .Some(corr) && corr != cmd.tag {

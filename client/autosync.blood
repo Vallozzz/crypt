@@ -32,6 +32,8 @@ pub const AUTOSYNC_FLUSH_BACKOFF_MS: u64 = 30_000
 pub const AUTOSYNC_FOLDER_RESUME_MS: u64 = 2_000
 /// Periodic re-check cadence for already-synced non-`INBOX` IMAP folders.
 pub const AUTOSYNC_FOLDER_INTERVAL_MS: u64 = 300_000
+/// At most one tracked draft proof per account every minute; ordinary folder sync excludes Drafts.
+pub const AUTOSYNC_DRAFT_PROBE_MS: u64 = 60_000
 /// Every Nth background folder pick selects the globally least-recently-attempted due folder
 /// across all tiers, synced states, and accounts so continuously due higher tiers cannot starve others.
 pub const AUTOSYNC_FOLDER_FAIR_EVERY: u64 = 4
@@ -94,6 +96,8 @@ pub struct AccountPace {
     next_sync_ms: u64 = 0
     next_send_ms: u64 = 0
     next_flush_ms: u64 = 0
+    next_draft_probe_ms: u64 = 0
+    draft_probe_after: str = ""
     failures: u32 = 0
     send_failures: u32 = 0
     flush_failures: u32 = 0
@@ -204,6 +208,8 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 next_sync_ms: p.next_sync_ms,
                 next_send_ms: p.next_send_ms,
                 next_flush_ms: p.next_flush_ms,
+                next_draft_probe_ms: p.next_draft_probe_ms,
+                draft_probe_after: p.draft_probe_after.clone(),
                 failures: p.failures,
                 send_failures: p.send_failures,
                 flush_failures: p.flush_failures,
@@ -494,6 +500,9 @@ pub fn autosync_rebase_clock(mut sched: AutoSync, now_ms: u64) {
         }
         if sched.paces[i].inbox_listed_ms > now_ms {
             sched.paces[i].inbox_listed_ms = now_ms
+        }
+        if sched.paces[i].next_draft_probe_ms > now_ms + AUTOSYNC_DRAFT_PROBE_MS {
+            sched.paces[i].next_draft_probe_ms = now_ms + AUTOSYNC_DRAFT_PROBE_MS
         }
         if sched.paces[i].next_sync_ms > cap {
             sched.paces[i].next_sync_ms = cap
@@ -1222,6 +1231,43 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
     (false, false)
 }
 
+/// No general Drafts sweep: select only a tracked, saved target. Advance the cursor
+/// even when a server fails to prove this particular copy, so other drafts get a turn.
+fn autosync_draft_probe(mut db: sqlite.Db, mut sched: AutoSync, login: SignIn, limited: bool, busy: bool, now_ms: u64) -> Option<post.ImapDraftProbe>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    // Reconciliation is optional read-only maintenance, never a prerequisite
+    // for queued writes or Sent filing. They already own the flush slot.
+    if busy || limited || login.kind != "imap" || !login.write { return .None }
+    let after = ""
+    if pace_find(sched, login.account) is .Some(p) {
+        if p.next_draft_probe_ms > now_ms || p.rate_limit_until_ms > now_ms { return .None }
+        after = p.draft_probe_after.clone()
+    }
+    let page = try { post.imap_draft_probes(mut db, login.account, after, 8)? } catch {
+        post.Fault { .. } => return .None
+        _ => ?
+    }
+    if page.probes.len() == 0 && page.next == "" && after != "" {
+        page = try { post.imap_draft_probes(mut db, login.account, "", 8)? } catch {
+            post.Fault { .. } => return .None
+            _ => ?
+        }
+    }
+    if page.probes.len() > 0 {
+        return try { .Some(page.probes.remove(0)?) } catch { std.NotFound { .. } => .None }
+    }
+    // Advance past locally invalid rows (no provider call), rather than let
+    // the first invalid page permanently starve later eligible drafts.
+    if page.next != "" { autosync_record_draft_probe(mut sched, login.account, page.next, now_ms) }
+    .None
+}
+
+fn autosync_record_draft_probe(mut sched: AutoSync, account: str, draft: str, now_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].next_draft_probe_ms = now_ms + AUTOSYNC_DRAFT_PROBE_MS
+    sched.paces[idx].draft_probe_after = draft.clone()
+}
+
 priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                            profile_dir: str, limited: bool, now_ms: u64) -> (bool, bool)
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
@@ -1238,10 +1284,16 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         let ripe = ripe_intent_count(mut db, account, now_ms)?
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
         let sent_due = if limited || !sent_filing_eligible(mut db, logins[i])? { false } else { post.sent_filing_due(mut db, account, now_ms)? }
-        if ripe == 0 && !drafts_due && !sent_due { continue }
+        let busy = ripe > 0 || drafts_due || sent_due
+        let probe = autosync_draft_probe(mut db, mut sched, logins[i], limited, busy, now_ms)?
+        if ripe == 0 && !drafts_due && !sent_due && probe is .None { continue }
+        if probe is .Some(p) { autosync_record_draft_probe(mut sched, account, p.draft, now_ms) }
         sched.flush_cursor = (i + 1) % logins.len()
         let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
-        if refresh != RefreshState.Ready { record_flush_failure(mut sched, account, now_ms); return (true, refresh_recorded_trouble(refresh)) }
+        if refresh != RefreshState.Ready {
+            if busy { record_flush_failure(mut sched, account, now_ms) }
+            return (true, refresh_recorded_trouble(refresh))
+        }
         let login = logins[i].clone()
         let rev = post.revision(mut db)?
         let cutoff = if now_ms > AUTOSYNC_UNDO_GRACE_MS { now_ms - AUTOSYNC_UNDO_GRACE_MS } else { 1u64 }
@@ -1264,6 +1316,9 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)
                 if clear_auth_refusal_streak(mut db, account, now_ms)? { trouble_changed = true }
+                if probe is .Some(p) {
+                    let _ = reconcile_imap_draft(mut db, mut link, p, wall_ms())?
+                }
                 if ripe > 0 { apply_imap(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut res, .All)? }
                 if sent_due { sent_res = file_sent_imap(mut db, mut link, login)? }
@@ -1278,10 +1333,14 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 false
             }
         }
-        if ok && res.unresolved == 0 {
-            if sent_res.throttle_ms == 0 { record_flush_ok(mut sched, account) }
-        } else {
-            record_flush_failure(mut sched, account, now_ms)
+        // Optional proof cadence is independent of queued-write backoff:
+        // a protocol/size refusal must not delay a newly arriving real write.
+        if busy {
+            if ok && res.unresolved == 0 {
+                if sent_res.throttle_ms == 0 { record_flush_ok(mut sched, account) }
+            } else {
+                record_flush_failure(mut sched, account, now_ms)
+            }
         }
         if sent_res.throttle_ms > 0 {
             let base = std.num.max<u64>(now_ms, wall_ms())
@@ -1455,6 +1514,20 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                     let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS
                     let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
                     at = min_nonzero(at, target)
+                }
+                if !limited && login.kind == "imap" {
+                    let probe_due = if pace_find(sched, account) is .Some(p) { p.next_draft_probe_ms } else { 0u64 }
+                    let held = if pace_find(sched, account) is .Some(p) { p.rate_limit_until_ms } else { 0u64 }
+                    let eligible = try {
+                        let page = post.imap_draft_probes(mut db, account, "", 1)?
+                        page.next != "" || page.probes.len() > 0
+                    } catch {
+                        post.Fault { .. } => false
+                        _ => ?
+                    }
+                    if eligible {
+                        at = min_nonzero(at, std.num.max<u64>(now, std.num.max<u64>(held, std.num.max<u64>(flush_wait, probe_due))))
+                    }
                 }
                 if !limited && sent_filing_eligible(mut db, login)? {
                     if post.sent_filing_wake(mut db, account, now)? is .Some(due_u) {

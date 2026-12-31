@@ -1,0 +1,313 @@
+/// Reconcile a tracked IMAP draft only after the transport positively proved
+/// its old UID is gone and searched the same Drafts mailbox and UIDVALIDITY.
+/// Neither a stale local list nor a partial pull is authority for this operation.
+namespace post
+
+@derive(Eq)
+pub struct ImapDraftProbe {
+    account: str
+    draft: str
+    revision: i64
+    baseline_rev: i64
+    entry: str
+    place: str
+    remote: str
+    validity: u32
+    uid: u32
+    mid: str
+    size: u64 = 0
+    hash: str = ""
+    record_id: i64 = 0
+    attempt: i64 = 0
+}
+
+/// The caller has obtained positive old-UID absence and a sufficiently complete
+/// search. A failed/incomplete/changed-epoch lookup must never be passed here.
+pub enum ImapDraftProof {
+    Missing
+    Ambiguous
+    Replacement { mail: SyncMail }
+}
+
+/// A plain-text replacement only. Unsupported MIME, damaged/partial sources,
+/// encryption, attachments or duplicate identity headers are not auto-adopted.
+priv fn di_plain(raw: [u8]) -> Option<letter.Mail> {
+    if raw.len == 0 || raw.len > 4_194_304 { return .None }
+    let split = letter.head_split(raw, 0, raw.len())
+    if split.at >= raw.len() { return .None }
+    let mime = letter.mime_head(raw, 0, split.at)
+    if mime.kind != "text/plain" || mime.name != "" || mime.disposition is .Attachment || mime.encoding is .Unknown { return .None }
+    let charset = lower(mime.charset.trim())
+    if !(charset == "" || charset == "utf-8" || charset == "utf8" || charset == "us-ascii" || charset == "ascii") { return .None }
+    let seen: Vec<str> = []
+    let guarded: Vec<str> = ["content-type", "content-transfer-encoding", "content-disposition", "message-id", "from", "subject", "to", "cc", "bcc", "references", "in-reply-to", "reply-to", "disposition-notification-to"]
+    for field in letter.fields(raw) {
+        let name = lower(field.name)
+        if guarded.contains(name) {
+            if seen.contains(name) { return .None }
+            seen.push(name)
+        }
+    }
+    if !seen.contains("message-id") || !seen.contains("from") { return .None }
+    // The general mail reader is forgiving: damaged body transfers can look
+    // readable but lose bytes. Auto-adoption must not use that lossy fallback.
+    let decoded = std.bytes.Bytes.new()
+    let complete = match mime.encoding {
+        .Base64 => letter.b64_decode(raw, split.end, raw.len(), mut decoded)
+        .Quoted => letter.qp_decode(raw, split.end, raw.len(), mut decoded)
+        .Identity => { decoded.push_bytes(raw[split.end..raw.len()]); true }
+        .Unknown => false
+    }
+    if !complete || !std.bytes.is_valid_utf8(decoded.view_of()) { return .None }
+    if charset == "us-ascii" || charset == "ascii" {
+        for i in 0..decoded.len() { if decoded.byte(i) >= 128 { return .None } }
+    }
+    let words = decoded.to_str() ?? return .None
+    let .Some(mail) = letter.decode(raw) else { return .None }
+    if mail.truncated || mail.encrypted || mail.html != "" || mail.attachments.len() != 0 || mail.reply_to != "" || letter.text_norm(words) != mail.text { return .None }
+    if mail.text.len() > 1_048_576 { return .None }
+    for c in mail.text.chars() {
+        if (c < 32 && c != 9 && c != 10) || c == 127 { return .None }
+    }
+    .Some(mail)
+}
+
+/// A current or originally continued linked copy, in this account's effective
+/// Drafts folder. The same row is read again inside the settlement transaction.
+priv fn di_probe(mut db: sqlite.Db, account: str, draft: str) -> Option<ImapDraftProbe>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if remote_kind(mut db, account)? != .Some(RemoteKind.Imap) { return .None }
+    let .Some(place) = place_for_role(mut db, account, PlaceRole.Drafts)? else { return .None }
+    if imap_place_absent(mut db, account, place)? { return .None }
+    let remote = place_remote(mut db, account, place)?
+    if remote == "" { return .None }
+    let revision = 0i64
+    let entry = ""
+    let look = ""
+    {
+        let st = db.prepare("SELECT d.revision,k.entry,k.look FROM drafts d JOIN draft_continues k ON k.draft=d.id AND k.account=d.account
+            WHERE d.id=?1 AND d.account=?2 AND d.state='open' AND NOT EXISTS
+            (SELECT 1 FROM outbox o WHERE o.draft=d.id AND o.state<>'canceled')")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(draft.clone()),.Text(account.clone())])?
+        if !st.step()? { return .None }
+        revision = st.int(0)?; entry = st.text(1)?; look = st.text(2)?
+    }
+    if revision <= 0 { return .None }
+    let .Some(key) = se_imap_key(entry) else { return .None }
+    if key.place != place { return .None }
+    if has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND (resetting=1 OR (validity<>0 AND validity<>?3))",
+        [.Text(account.clone()), .Text(place.clone()), .UInt(key.validity.to_u64())])? { return .None }
+    let row = dj_of_draft(mut db, draft)?
+    if row.claim is .Some(_) || row.uncertain || row.keep || (row.id != 0 && row.account != account) { return .None }
+    if row.id != 0 && !(row.state is .Saved | .Local | .Off || row.state is .Conflict && row.other == "") { return .None }
+    let baseline = 1i64
+    let mids: Vec<str> = []
+    let size = 0u64
+    let hash = ""
+    if row.entry != "" {
+        if row.entry != entry || row.server != entry || row.saved_remote != remote { return .None }
+        if (row.hash == "" || row.size == 0) && !(row.state is .Conflict && row.hash == "" && row.size == 0) { return .None }
+        baseline = get_int(mut db, "SELECT saved_rev FROM draft_remote WHERE id=?1", [.Int(row.id)])?
+        if baseline <= 0 || baseline > revision { return .None }
+        se_push_mid(mut mids, row.mid)
+        size = row.size; hash = row.hash.clone()
+    } else {
+        let parsed = std.json.decode_value_bytes(look, 8) ?? std.json.Value.Null
+        if list_len(parsed) != 4 { return .None }
+        let .Str { value: link_mid } = list_at(parsed, 3) else { return .None }
+        se_push_mid(mut mids, link_mid)
+        // Continued-only baseline: retain evidence while it is available. If
+        // the original source is already missing, do not auto-adopt its body.
+        let rid = find_int(mut db, "SELECT m.rid FROM messages m JOIN message_source s ON s.rid=m.rid WHERE m.account=?1 AND m.id=?2 AND length(s.raw) BETWEEN 1 AND 4194304",
+            [.Text(account.clone()), .Text(entry.clone())])?
+        if rid is .Some(r) {
+            let raw = source_bytes(mut db, r)?
+            if di_plain(raw) is .Some(_) { size = raw.len(); hash = sha256_hex(raw) }
+        }
+    }
+    if mids.len() != 1 { return .None }
+    .Some(ImapDraftProbe { account: account.clone(), draft: draft.clone(), revision, baseline_rev: baseline, entry,
+        place, remote, validity: key.validity, uid: key.uid, mid: mids[0].clone(), size, hash, record_id: row.id, attempt: row.attempt })
+}
+
+pub struct ImapDraftProbePage {
+    probes: Vec<ImapDraftProbe> = []
+    /// Last scanned ID, even when none of this page's drafts could be probed.
+    /// Empty only when the page scanned no rows; the caller can then wrap.
+    next: str = ""
+}
+
+/// Select a bounded ascending page of tracked open drafts. The transport can
+/// continue from the last scanned ID and wrap; no mail is fetched or written.
+pub fn imap_draft_probes(mut db: sqlite.Db, account: str, after: str, limit: u64) -> ImapDraftProbePage
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let page = ImapDraftProbePage {}
+    if limit == 0 { return page }
+    let cap = std.num.min<u64>(limit, 32)
+    let ids: Vec<str> = []
+    {
+        let st = db.prepare("SELECT d.id FROM drafts d JOIN draft_continues k ON k.draft=d.id AND k.account=d.account
+            LEFT JOIN draft_remote r ON r.draft=d.id AND r.account=d.account
+            WHERE d.account=?1 AND d.id>?2 AND d.state='open' AND coalesce(r.claim,'')='' AND coalesce(r.uncertain,0)=0
+            AND coalesce(r.keep,0)=0 AND (coalesce(r.state,'local') IN ('local','saved','off') OR (r.state='conflict' AND r.other=''))
+            AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft=d.id AND o.state<>'canceled') ORDER BY d.id LIMIT ?3")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(after.clone()), .UInt(cap)])?
+        while st.step()? { ids.push(st.text(0)?) }
+    }
+    for id in ids {
+        page.next = id.clone()
+        if di_probe(mut db, account, id)? is .Some(probe) { page.probes.push(probe) }
+    }
+    page
+}
+
+/// Parse all mailbox entries without dropping malformed addresses or moving
+/// duplicate recipients between To, Cc and Bcc during automatic adoption.
+priv fn di_addresses(line: str) -> Option<Vec<str>> {
+    if line.trim() == "" { return .Some([]) }
+    let addresses: Vec<letter.Address> = []
+    if !letter.address_parse(line, 0, line.len(), mut addresses) || addresses.len() == 0 { return .None }
+    let out: Vec<str> = []
+    for address in addresses {
+        if !letter.mailbox_valid(address.mailbox) { return .None }
+        out.push(letter.address_text([address.clone()]))
+    }
+    .Some(out)
+}
+
+priv fn di_fields(mail: letter.Mail) -> Option<cd_Lists> {
+    let .Some(to) = di_addresses(mail.to) else { return .None }
+    let .Some(cc) = di_addresses(mail.cc) else { return .None }
+    let .Some(bcc) = di_addresses(mail.bcc) else { return .None }
+    let count = to.len()+cc.len()+bcc.len()
+    let lists = cd_normalize(to, cc, bcc)
+    if lists.to.len()+lists.cc.len()+lists.bcc.len() != count || !cd_fits(lists, mail.subject, mail.text) { return .None }
+    .Some(lists)
+}
+
+/// The clean plain-text replacement may edit the subject, recipients, receipt
+/// and body. Never silently change From, account, reply/thread identity, quote,
+/// file order or other unsupported content.
+priv fn di_adoption_fields(mut db: sqlite.Db, probe: ImapDraftProbe, mail: letter.Mail) -> Option<cd_Lists>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if probe.revision != probe.baseline_rev || probe.size == 0 || probe.hash == "" { return .None }
+    if !sender_allowed(mut db, probe.account, mail.address)? { return .None }
+    if has_row(mut db, "SELECT 1 FROM draft_files WHERE draft=?1", [.Text(probe.draft.clone())])? { return .None }
+    let .Some(lists) = di_fields(mail) else { return .None }
+    let st = db.prepare("SELECT coalesce(nullif(trim(d.sender),''),a.address),d.quote,d.refs FROM drafts d JOIN accounts a ON a.id=d.account WHERE d.id=?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, probe.draft)?
+    if !st.step()? { return .None }
+    let sender = st.text(0)?
+    if !sender.eq_ignore_ascii_case(mail.address) || st.text(1)? != "" || json_texts(st.text(2)?) != cd_refs(mail) { return .None }
+    .Some(lists)
+}
+
+/// The transport's exact candidate may already be listed. Keep its own source
+/// and UID; if an older generic pull had aliased it to the old RID, repair only
+/// that proven candidate copy. Never rewrite another message's source.
+priv fn di_store_copy(mut db: sqlite.Db, probe: ImapDraftProbe, mail: SyncMail, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let alias = has_row(mut db, "SELECT 1 FROM copies c JOIN messages m ON m.rid=c.rid WHERE c.account=?1 AND c.key=?2 AND m.id<>c.key",
+        [.Text(probe.account.clone()), .Text(mail.key.clone())])?
+    let items: Vec<SyncItem> = [.Removed(probe.entry.clone())]
+    if alias { items.push(.Removed(mail.key.clone())) }
+    items.push(.Mail { mail: mail.clone() })
+    let report = sy_apply(mut db, SyncBatch { account: probe.account.clone(), place: probe.place.clone(), validity: probe.validity, targeted: true, items }, now_ms)?
+    if report.missing.len() != 0 { return false }
+    let rid = find_int(mut db, "SELECT m.rid FROM messages m JOIN copies c ON c.rid=m.rid AND c.account=m.account JOIN message_source s ON s.rid=m.rid
+        WHERE m.account=?1 AND m.id=?2 AND c.key=?2 AND c.place=?3 AND c.uid=?4 AND ${CD_SERVER_DRAFT}",
+        [.Text(probe.account.clone()), .Text(mail.key.clone()), .Text(probe.place.clone()), .UInt(mail.uid.to_u64())])?
+    let .Some(r) = rid else { return false }
+    let raw = source_bytes(mut db, r)?
+    raw.len() == mail.source.len() && sha256_hex(raw) == sha256_hex(mail.source)
+}
+
+/// Create/update a durable review status without changing the local draft's
+/// words or revision. Ambiguous cases have no selected remote other_version.
+priv fn di_review(mut db: sqlite.Db, probe: ImapDraftProbe, state: str, other: str, now_ms: u64)
+    -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if probe.record_id == 0 {
+        exec(mut db, "INSERT INTO draft_remote(draft,account,state,mid,server,entry,saved_remote,saved_size,saved_hash,saved_rev,remote_ms,other,settled_ms)
+            VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,?10)",
+            [.Text(probe.draft.clone()),.Text(probe.account.clone()),.Text(state.clone()),.Text(probe.mid.clone()),.Text(probe.entry.clone()),
+             .Text(probe.remote.clone()),.UInt(probe.size),.Text(probe.hash.clone()),.Int(probe.baseline_rev),.UInt(now_ms),.Text(other.clone())])?
+    } else {
+        exec(mut db, "UPDATE draft_remote SET state=?2,other=?3,remote_ms=?4,keep=0,reason='',next_ms=NULL,settled_ms=?4,
+            saved_rev=CASE WHEN entry='' THEN ?7 ELSE saved_rev END,
+            saved_remote=CASE WHEN entry='' THEN ?8 ELSE saved_remote END,
+            saved_size=CASE WHEN entry='' THEN ?9 ELSE saved_size END,
+            saved_hash=CASE WHEN entry='' THEN ?10 ELSE saved_hash END,
+            entry=CASE WHEN entry='' THEN ?5 ELSE entry END, server=CASE WHEN server='' THEN ?5 ELSE server END,
+            mid=?6 WHERE id=?1 AND (state<>?2 OR other<>?3 OR entry='' OR server='')",
+            [.Int(probe.record_id),.Text(state.clone()),.Text(other.clone()),.UInt(now_ms),.Text(probe.entry.clone()),.Text(probe.mid.clone()),
+             .Int(probe.baseline_rev),.Text(probe.remote.clone()),.UInt(probe.size),.Text(probe.hash.clone())])?
+    }
+    db.changes() != 0
+}
+
+/// Apply a proven replacement in a single transaction. Returning false means
+/// a stale local fence/epoch or unsupported proof; no draft was changed.
+pub fn imap_draft_reconcile(mut db: sqlite.Db, probe: ImapDraftProbe, proof: ImapDraftProof, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if now_ms > 4611686018427387904 { fail invalid() }
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    let .Some(current) = di_probe(mut db, probe.account, probe.draft)? else { tr_commit(mut db)?; return false }
+    if current != probe { tr_commit(mut db)?; return false }
+    let before = revision(mut db)?
+    let changed = false
+    match proof {
+        .Missing => {
+            let _ = sy_apply(mut db, SyncBatch { account:probe.account.clone(), place:probe.place.clone(), validity:probe.validity, targeted:true,
+                items:[.Removed(probe.entry.clone())] }, now_ms)?
+            // No exact replacement in Drafts does not prove deletion rather than
+            // sending elsewhere or a changed Message-ID. Preserve a blocked conflict.
+            changed = di_review(mut db, probe, "conflict", "", now_ms)?
+        }
+        .Ambiguous => { changed = di_review(mut db, probe, "conflict", "", now_ms)? }
+        .Replacement { mail } => {
+            let .Some(key) = se_imap_key(mail.key) else { tr_commit(mut db)?; return false }
+            if key.place != probe.place || key.validity != probe.validity || key.uid != mail.uid || key.uid == probe.uid || mail.mid != probe.mid || mail.source.len() == 0 {
+                tr_commit(mut db)?; return false
+            }
+            // Caller verified remote search uniqueness. Confirm the full local
+            // source identity and account ownership independently.
+            let .Some(parsed) = letter.decode(mail.source) else { tr_commit(mut db)?; return false }
+            if parsed.id != probe.mid || parsed.address != mail.address || !sender_allowed(mut db, probe.account, parsed.address)? {
+                tr_commit(mut db)?; return false
+            }
+            if has_row(mut db, "SELECT 1 FROM draft_continues k WHERE k.account=?1 AND k.entry=?2 AND k.draft<>?3 AND ${CD_LIVE}",
+                [.Text(probe.account.clone()), .Text(mail.key.clone()), .Text(probe.draft.clone())])? {
+                changed = di_review(mut db, probe, "conflict", "", now_ms)?
+            } else {
+                if !di_store_copy(mut db, probe, mail, now_ms)? { rollback_quiet(mut db); return false }
+                let supported: Option<cd_Lists> = match di_plain(mail.source) { .Some(plain) => di_adoption_fields(mut db, probe, plain)?, .None => .None }
+                if supported is .Some(fields) && probe.revision < 9223372036854775807 {
+                    let next = probe.revision + 1
+                    exec(mut db, "UPDATE drafts SET body=?2,revision=?3,saved_ms=?4,recipients=?6,cc=?7,bcc=?8,subject=?9,receipt=?10
+                        WHERE id=?1 AND revision=?5 AND state='open'", [.Text(probe.draft.clone()),.Text(parsed.text.clone()),.Int(next),.UInt(now_ms),.Int(probe.revision),
+                        .Text(texts_json(fields.to)),.Text(texts_json(fields.cc)),.Text(texts_json(fields.bcc)),.Text(parsed.subject.clone()),.Bool(parsed.receipt)])?
+                    if db.changes() != 1 { rollback_quiet(mut db); return false }
+                    dj_link(mut db, probe.account, probe.draft, mail.key, now_ms)?
+                    // Upsert only the provider-state snapshot; do not manufacture
+                    // a pending job or a write claim for an externally saved edit.
+                    exec(mut db, "INSERT INTO draft_remote(draft,account,state,mid,server,entry,saved_remote,saved_size,saved_hash,saved_rev,saved_ms,settled_ms)
+                        VALUES(?1,?2,'saved',?3,?4,?4,?5,?6,?7,?8,?9,?9)
+                        ON CONFLICT(draft) DO UPDATE SET state='saved',mid=excluded.mid,server=excluded.server,entry=excluded.entry,
+                        saved_remote=excluded.saved_remote,saved_size=excluded.saved_size,saved_hash=excluded.saved_hash,saved_rev=excluded.saved_rev,
+                        saved_ms=excluded.saved_ms,settled_ms=excluded.settled_ms,remote_ms=0,other='',keep=0,reason='',next_ms=NULL",
+                        [.Text(probe.draft.clone()),.Text(probe.account.clone()),.Text(probe.mid.clone()),.Text(mail.key.clone()),.Text(probe.remote.clone()),
+                         .UInt(mail.source.len()),.Text(sha256_hex(mail.source)),.Int(next),.UInt(now_ms)])?
+                    changed = true
+                } else { changed = di_review(mut db, probe, "conflict", mail.key, now_ms)? }
+            }
+        }
+    }
+    if changed { let _ = bump(mut db)? }
+    let changed_revision = revision(mut db)? != before
+    tr_commit(mut db)?
+    changed_revision
+}

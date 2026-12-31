@@ -2043,3 +2043,32 @@ test "server_owner replies to wake ticks immediately and serves cached reads dur
         }
     }
 }
+
+
+test "tracked IMAP draft probe pacing is independent of ordinary folder sync" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = bg_seed_imap(mut db, "a")?
+        let _ = post.sync_places(mut db, "a", [
+            post.Place { key: "INBOX", remote: "INBOX", role: .Inbox },
+            post.Place { key: post.sha256_hex("Drafts"), remote: "Drafts", role: .Drafts },
+        ], true, 1000)?
+        let sched = AutoSync {}
+        // Merely having a Drafts folder does not justify probing it.
+        assert autosync_draft_probe(mut db, mut sched, login, false, false, 1000)? is .None
+        autosync_record_draft_probe(mut sched, "a", "draft-1", 1000)
+        let .Some(pace) = pace_find(sched, "a") else { assert false; return }
+        assert pace.next_draft_probe_ms == 1000 + AUTOSYNC_DRAFT_PROBE_MS
+        assert pace.draft_probe_after == "draft-1"
+        assert pace.next_flush_ms == 0
+        assert autosync_draft_probe(mut db, mut sched, login, false, true, 1000 + AUTOSYNC_DRAFT_PROBE_MS)? is .None
+        assert autosync_draft_probe(mut db, mut sched, login, true, false, 1000 + AUTOSYNC_DRAFT_PROBE_MS)? is .None
+        // A backward clock jump cannot postpone the scan beyond its cadence.
+        autosync_rebase_clock(mut sched, 100)
+        let .Some(rebased) = pace_find(sched, "a") else { assert false; return }
+        assert rebased.next_draft_probe_ms == 100 + AUTOSYNC_DRAFT_PROBE_MS
+        assert folder_tier_for(.Drafts) is .None
+    }
+}

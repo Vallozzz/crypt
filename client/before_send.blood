@@ -80,34 +80,42 @@ fn guard_alike(look: post.SentLook, found: provider.SentHead) -> bool {
     when == 0 || when + 60000 >= look.after_ms
 }
 
-/// Each linked copy by the mailbox, UIDVALIDITY and UID it was written
-/// under, then the account's own Sent mailbox. Every mailbox is examined,
-/// never selected.
+/// Check the exact last-known authoritative IMAP draft, not merely an old UID.
+/// A changed/missing copy can mean an edit, deletion, or send on another device.
+/// Sent may prove a send, but absence in Sent does not authorize stale text.
 fn guard_imap(mut link: provider.ImapLink, plan: post.SentPlan, own: Vec<str>) -> SendGuard
     needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
-    let checked = false
+    if !plan.guarded() { return .Clear }
     for copy in plan.copies {
-        // A key that names no Drafts mailbox of this account identifies no
-        // message to ask about. It cannot show the draft is still there.
         if copy.remote == "" || copy.uid == 0 || copy.validity == 0 { continue }
-        checked = true
+        // Only a copy with the exact authoritative baseline can authorize this
+        // send. Other historical keys are evidence for the Sent lookup only.
+        let snapshot = provider.DraftSnapshot { size: copy.size, sha256: copy.hash.clone() }
+        if snapshot.size > provider.IMAP_DRAFT_MAX || !provider.draft_snapshot_ok(snapshot.clone()) { continue }
         let place = provider.ImapPlace { mailbox: copy.remote.clone(), key: copy.place.clone(), validity: copy.validity }
-        let state = try { link.sent_copy(place, copy.uid)? } catch {
-            // Another UIDVALIDITY, or no such mailbox now: the name means nothing.
-            provider.ProviderError.InvalidCheckpoint => provider.SentCopyState.Gone
-            provider.ProviderError.Gone => provider.SentCopyState.Gone
+        let target = provider.ImapDraftCopy { place: place.clone(), uid: copy.uid, snapshot }
+        let state = try { link.draft_check_assigned(target)? } catch {
+            // Another epoch, absent folder or incompatible Drafts designation
+            // is not proof of an unchanged draft. Still check Sent below.
+            provider.ProviderError.InvalidCheckpoint => provider.DraftState.Gone
+            provider.ProviderError.Gone => provider.DraftState.Gone
+            provider.ProviderError.Unsupported => provider.DraftState.Changed
             _ => ?
         }
-        // Still a draft where the account keeps it: nothing was sent.
-        if state is .Draft { return .Clear }
+        if state is .Same {
+            // Some IMAP clients append a replacement before expunging the old
+            // UID. Where a baseline Message-ID is known, only a stable unique
+            // identity can release the send. Without it, the exact old-byte
+            // snapshot is the strongest available proof.
+            if copy.mid == "" { return .Clear }
+            let proof = link.draft_replacement(place, copy.uid, copy.mid, copy.size)?
+            if proof is .Present { return .Clear }
+        }
     }
     let ids = guard_ids(plan)?
-    if ids.len() == 0 && plan.looks.len() == 0 {
-        if !checked { return .Clear }
-        fail provider.ProviderError.Unsupported
-    }
-    // Every linked copy is gone and Sent cannot be asked. Nothing here can
-    // show it was not sent, so it does not go.
+    if ids.len() == 0 && plan.looks.len() == 0 { fail provider.ProviderError.Unsupported }
+    // Every authoritative copy is missing or changed. Look for positive Sent
+    // evidence, but an unfinished or empty search never releases this parcel.
     if plan.sent_remote == "" || plan.sent_place == "" { fail provider.ProviderError.Unsupported }
     for mid in ids {
         let found = link.sent_by_id(plan.sent_remote, plan.sent_place, mid, GUARD_IDS)?
@@ -122,10 +130,9 @@ fn guard_imap(mut link: provider.ImapLink, plan: post.SentPlan, own: Vec<str>) -
         for hit in found.heads {
             if guard_alike(look, hit) { return .Maybe { entry: hit.key.clone() } }
         }
-        // Older ones were left unread, and none of them is ruled out.
         if found.truncated { return .Maybe { entry: "" } }
     }
-    .Clear
+    fail provider.ProviderError.Unsupported
 }
 
 /// A connection of its own, signed in as the account that sends and closed

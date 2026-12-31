@@ -538,3 +538,55 @@ test "deleting another draft from Drafts does not clobber an active UndoDiscard"
     }
     assert undo_b4
 }
+
+test "a clean open draft adopts every field of a newer stored revision" {
+    let s = dp_shell(false)
+    s.draft.cc.set("old@example.com")
+    scribe.set_text(mut s.draft.body, "old words")
+    wire_notice(mut s, r#"{"type":"notice","notice":{"Changed":{"list":true}}}"#)
+    assert wire_pop_main(mut s, false) == .Some(r#"{"GetDraft":"d1"}"#)
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"mode":"New","from":"sender@example.com","server":{"Saved":{"revision":2,"at_ms":5}},"fields":{"to":["new@example.com"],"cc":[],"bcc":[],"subject":"", "body":"remote words"},"attachments":[]}}}"#)
+    assert s.draft.revision == 2 && s.draft.to.value == "new@example.com" && s.draft.cc.value == ""
+    assert s.draft.subject.value == "" && scribe.text(s.draft.body) == "remote words"
+    assert !s.draft.dirty && s.draft.status == .SavedRemote
+}
+
+test "a draft refresh cannot take an editor's revision or words after a late edit" {
+    let s = dp_shell(false)
+    wire_notice(mut s, r#"{"type":"notice","notice":{"Changed":{"list":true}}}"#)
+    assert wire_pop_main(mut s, false) is .Some(_)
+    scribe.set_text(mut s.draft.body, "uncommitted local edit")
+    draft_edited(mut s)
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"mode":"New","server":"Local","fields":{"to":[],"cc":[],"bcc":[],"subject":"remote", "body":"remote words"},"attachments":[]}}}"#)
+    assert s.draft.revision == 1 && scribe.text(s.draft.body) == "uncommitted local edit" && s.draft.dirty
+}
+
+test "a draft refresh leaves marked IME text and its old revision intact" {
+    let s = dp_shell(false)
+    wire_notice(mut s, r#"{"type":"notice","notice":{"Changed":{"list":true}}}"#)
+    assert wire_pop_main(mut s, false) is .Some(_)
+    s.marking = fid_to()
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"mode":"New","server":"Local","fields":{"to":[],"cc":[],"bcc":[],"subject":"remote","body":"remote words"},"attachments":[]}}}"#)
+    assert s.draft.revision == 1 && s.draft.to.value == "mira@example.com"
+    assert !s.draft.dirty
+}
+
+test "a draft refresh leaves the revision bound to an open attachment chooser" {
+    let s = dp_shell(false)
+    wire_notice(mut s, r#"{"type":"notice","notice":{"Changed":{"list":true}}}"#)
+    assert wire_pop_main(mut s, false) is .Some(_)
+    let _ = reduce(mut s, .AttachFile)
+    assert s.file is .Choose && !s.draft.filing
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"mode":"New","server":"Local","fields":{"to":[],"cc":[],"bcc":[],"subject":"remote","body":"remote words"},"attachments":[]}}}"#)
+    assert s.draft.revision == 1 && s.file is .Choose && s.draft.subject.value == "Hello"
+}
+
+test "a failed draft refresh keeps the clean open editor intact" {
+    let s = dp_shell(false)
+    scribe.set_text(mut s.draft.body, "previous saved words")
+    wire_notice(mut s, r#"{"type":"notice","notice":{"Changed":{"list":true}}}"#)
+    assert wire_pop_main(mut s, false) is .Some(_)
+    deliver(mut s, r#"{"err":"Offline"}"#)
+    assert s.draft.open && s.draft.revision == 1 && s.draft.phase == .Idle && !s.draft.dirty
+    assert scribe.text(s.draft.body) == "previous saved words" && s.draft.status == .Saved
+}

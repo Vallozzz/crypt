@@ -1,0 +1,234 @@
+/// Deterministic provider transcript tests for the tracked-draft replacement proof. No network.
+namespace provider
+
+@derive(Copy, Eq)
+priv enum DrpTestMode {
+    Replacement
+    Duplicate
+    PresentLarge
+    AssignedPlain
+    PresentRace
+    PartialMembers
+    TruncatedRaw
+    ChangedEpoch
+    ChangedMembers
+    MissingInverse
+    IncompleteInverse
+    DeletedCandidate
+}
+
+priv struct DrpTestState {
+    mode: DrpTestMode = .Replacement
+    out: str = ""
+    tag: str = ""
+    selects: u64 = 0
+    members: u64 = 0
+    mids: u64 = 0
+    unexpected: bool = false
+}
+
+priv service DrpTestScript {
+    fn reset(mode: DrpTestMode)
+    fn greet()
+    fn hear(line: str)
+    fn answer() -> str
+    fn unexpected() -> bool
+    fn members() -> u64
+}
+
+priv fn drpt_raw() -> str {
+    "Message-ID: <tracked@example.test>\r\nFrom: a@example.test\r\nTo: b@example.test\r\nSubject: edited\r\n\r\nNew body"
+}
+
+priv fn drpt_reply(mut st: DrpTestState, line: str) {
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space == line.len() {
+        st.out.push("${st.tag} OK AUTHENTICATE completed\r\n")
+        return
+    }
+    let tag = line[0..space].clone()
+    let words = line[space + 1..line.len()].clone()
+    st.tag = tag.clone()
+    if words.starts_with("AUTHENTICATE PLAIN") { st.out.push("+ \r\n"); return }
+    if words == "CAPABILITY" {
+        st.out.push("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n${tag} OK CAPABILITY completed\r\n")
+        return
+    }
+    if words.starts_with("LIST ") {
+        let role = if st.mode == .AssignedPlain { "\\HasNoChildren" } else { "\\Drafts" }
+        st.out.push("* LIST (${role}) \"/\" \"Drafts\"\r\n${tag} OK LIST completed\r\n")
+        return
+    }
+    if words == "EXAMINE Drafts" || words == "EXAMINE \"Drafts\"" {
+        st.selects += 1
+        let validity: u32 = if st.mode == .ChangedEpoch && st.selects > 1 { 43 } else { 42 }
+        let count: u32 = if st.mode == .PresentLarge { 600 } else { 2 }
+        let next = if st.mode == .PresentRace { "" } else { "* OK [UIDNEXT 90] ok\r\n" }
+        st.out.push("* FLAGS (\\Seen \\Draft \\Deleted)\r\n* ${count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY ${validity}] ok\r\n${next}${tag} OK [READ-ONLY] done\r\n")
+        return
+    }
+    if words == "UID FETCH 41 (UID FLAGS)" {
+        if st.mode is .Duplicate | .PresentLarge | .AssignedPlain | .PresentRace {
+            st.out.push("* 1 FETCH (UID 41 FLAGS (\\Draft))\r\n")
+        }
+        st.out.push("${tag} OK done\r\n")
+        return
+    }
+    if words == "UID SEARCH UID 1:*" {
+        st.members += 1
+        let ids = if st.mode == .PartialMembers { "77" } else if st.mode == .ChangedMembers && st.members > 1 { "77 80" } else { "77 79" }
+        st.out.push("* SEARCH ${ids}\r\n${tag} OK done\r\n")
+        return
+    }
+    if words.starts_with("UID SEARCH HEADER Message-ID ") {
+        st.mids += 1
+        if st.mode is .MissingInverse | .IncompleteInverse { st.out.push("${tag} OK done\r\n"); return }
+        let ids = if st.mode == .PresentRace { if st.mids == 1 { "41" } else { "41 77" } } else if st.mode is .PresentLarge | .AssignedPlain { "41" } else if st.mode == .Duplicate { "41 77" } else { "77" }
+        st.out.push("* SEARCH ${ids}\r\n${tag} OK done\r\n")
+        return
+    }
+    if words.starts_with("UID SEARCH NOT HEADER Message-ID ") {
+        let ids = if st.mode == .IncompleteInverse { "77" } else { "77 79" }
+        st.out.push("* SEARCH ${ids}\r\n${tag} OK done\r\n")
+        return
+    }
+    if words == "UID FETCH 77 (UID FLAGS)" {
+        let flag = if st.mode == .DeletedCandidate { "\\Draft \\Deleted" } else { "\\Draft" }
+        st.out.push("* 1 FETCH (UID 77 FLAGS (${flag}))\r\n${tag} OK done\r\n")
+        return
+    }
+    if words.starts_with("UID FETCH 77 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.") || words.starts_with("UID FETCH 41 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.") {
+        let uid: u32 = if words.starts_with("UID FETCH 41 ") { 41 } else { 77 }
+        let body = drpt_raw()
+        let n = body.len()
+        let size = if st.mode == .TruncatedRaw { n + 4 } else { n }
+        st.out.push("* 1 FETCH (UID ${uid} FLAGS (\\Draft) RFC822.SIZE ${size} BODY[]<0> {${n}}\r\n${body})\r\n${tag} OK done\r\n")
+        return
+    }
+    if words == "LOGOUT" { st.out.push("* BYE logging out\r\n${tag} OK done\r\n"); return }
+    st.unexpected = true
+    st.out.push("${tag} BAD unexpected command\r\n")
+}
+
+priv layer DrpTestScripted: DrpTestScript {
+    let state: std.sync.Shared<std.sync.Mutex<DrpTestState>> = std.sync.Shared.new_mutex<DrpTestState>(DrpTestState {})
+    fn reset(mode: DrpTestMode) { state.with_mutex(|mut st: DrpTestState| { st = DrpTestState { mode } }) }
+    fn greet() { state.with_mutex(|mut st: DrpTestState| { st.out.push("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] fixture ready\r\n") }) }
+    fn hear(line: str) { state.with_mutex(|mut st: DrpTestState| { drpt_reply(mut st, line) }) }
+    fn answer() -> str { state.with_mutex(|mut st: DrpTestState| -> str { std.mem.take(mut st.out) }) }
+    fn unexpected() -> bool { state.with_mutex(|mut st: DrpTestState| -> bool { st.unexpected }) }
+    fn members() -> u64 { state.with_mutex(|mut st: DrpTestState| -> u64 { st.members }) }
+}
+
+priv layer DrpTestWire: MailWire needs { DrpTestScript } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } {
+        if host != "imap.example.test" || port != 993 { fail .Invalid }
+        DrpTestScript.greet()
+        1
+    }
+    fn open_picture(host: str, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
+    fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
+    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { WireFault } { fail .Invalid }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { WireFault } {
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        let from: u64 = 0
+        for i in 0..text.len() {
+            if text.byte(i) != '\n' || i == 0 { continue }
+            DrpTestScript.hear(text[from..i - 1].clone())
+            from = i + 1
+        }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { WireFault } {
+        let out: Vec<u8> = []
+        out.push_bytes(DrpTestScript.answer())
+        out
+    }
+    fn close(conn: u64) {}
+    fn cancel_gen() -> u64 { 0 }
+}
+
+priv fn drpt_lookup() -> ImapDraftReplacement
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let server = MailServer { host: "imap.example.test", port: 993 }
+    let auth = SignIn.Password { user: "a@example.test", secret: "fixture-only" }
+    let link = imap_open(server, auth, WireLimits {}, ImapLimits {})?
+    defer ImapLink.close(move link)
+    let place = ImapPlace { mailbox: "Drafts", key: "Drafts", validity: 42 }
+    link.draft_replacement(place, 41, "<tracked@example.test>", 4000)?
+}
+
+test "tracked draft proof adopts only unique stable replacement bytes (issue 42)" {
+    provide { std.sys.Host, DrpTestScripted, DrpTestWire } {
+        DrpTestScript.reset(.Replacement)
+        let proof = drpt_lookup()?
+        let .Replacement { uid, raw } = proof else { assert false; return }
+        assert uid == 77
+        assert std.text.from_utf8_slice(raw.bytes)? == drpt_raw()
+        assert DrpTestScript.members() == 2
+        assert !DrpTestScript.unexpected()
+    }
+}
+
+test "tracked draft proof refuses unstable, partial, or truncated replacement evidence (issue 42)" {
+    for mode in [DrpTestMode.PartialMembers, DrpTestMode.TruncatedRaw, DrpTestMode.ChangedEpoch, DrpTestMode.ChangedMembers, DrpTestMode.IncompleteInverse] {
+        provide { std.sys.Host, DrpTestScripted, DrpTestWire } {
+            DrpTestScript.reset(mode)
+            let failed = try { let _ = drpt_lookup()?; false } catch { _ => true }
+            assert failed
+            assert !DrpTestScript.unexpected()
+        }
+    }
+}
+
+test "tracked draft proof rejects competing or deleted drafts and proves inverse absence (issue 42)" {
+    for mode in [DrpTestMode.Duplicate, DrpTestMode.DeletedCandidate] {
+        provide { std.sys.Host, DrpTestScripted, DrpTestWire } {
+            DrpTestScript.reset(mode)
+            let proof = drpt_lookup()?
+            if mode == .Duplicate { assert proof is .Competing } else { assert proof is .Ambiguous }
+            assert !DrpTestScript.unexpected()
+        }
+    }
+    provide { std.sys.Host, DrpTestScripted, DrpTestWire } {
+        DrpTestScript.reset(.MissingInverse)
+        assert drpt_lookup()? is .Missing
+        assert DrpTestScript.members() == 2
+        assert !DrpTestScript.unexpected()
+    }
+}
+
+test "tracked draft proof does not enumerate large folders for present unique copies (issue 42)" {
+    provide { std.sys.Host, DrpTestScripted, DrpTestWire } {
+        DrpTestScript.reset(.PresentLarge)
+        assert drpt_lookup()? is .Present
+        assert DrpTestScript.members() == 0
+        assert !DrpTestScript.unexpected()
+    }
+}
+
+test "assigned Drafts without SPECIAL-USE allow only exact read-only snapshot proof (issue 42)" {
+    provide { std.sys.Host, DrpTestScripted, DrpTestWire } {
+        DrpTestScript.reset(.AssignedPlain)
+        let server = MailServer { host: "imap.example.test", port: 993 }
+        let auth = SignIn.Password { user: "a@example.test", secret: "fixture-only" }
+        let link = imap_open(server, auth, WireLimits {}, ImapLimits {})?
+        defer ImapLink.close(move link)
+        assert link.drafts_folder() is .None
+        let place = ImapPlace { mailbox: "Drafts", key: "Drafts", validity: 42 }
+        let raw = drpt_raw()
+        let snapshot = draft_snapshot(raw)
+        assert link.draft_check_assigned(ImapDraftCopy { place: place.clone(), uid: 41, snapshot })? is .Same
+        assert link.draft_replacement(place, 41, "tracked@example.test", 4000)? is .Present
+        assert !DrpTestScript.unexpected()
+    }
+}
+
+test "tracked draft proof detects same-count competition without mutation indicators (issue 42)" {
+    provide { std.sys.Host, DrpTestScripted, DrpTestWire } {
+        DrpTestScript.reset(.PresentRace)
+        assert drpt_lookup()? is .Competing
+        assert DrpTestScript.members() == 0
+        assert !DrpTestScript.unexpected()
+    }
+}

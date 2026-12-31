@@ -288,6 +288,7 @@ export interface AttachmentData {
 export type DraftMode = "New" | "Reply" | "ReplyAll" | "Forward"
 
 export interface DraftFields {
+  request_read_receipt?: boolean
   to: string[]
   cc: string[]
   bcc: string[]
@@ -296,7 +297,7 @@ export interface DraftFields {
 }
 
 export interface DraftData {
-  server: string
+  server: string | Record<string, unknown>
   other_version: string | null
   quote: string
   from: string

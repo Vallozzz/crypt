@@ -1148,6 +1148,12 @@ priv struct SentTestState {
     imap_search_count: u64 = 0
     imap_next_uid: u32 = 10
     sent_msgs: Vec<SentTestMsg> = []
+    drafts_enabled: bool = false
+    draft_special: bool = true
+    draft_msgs: Vec<SentTestMsg> = []
+    draft_validity: u32 = 77
+    draft_next_uid: u32 = 11
+    imap_selected: str = ""
     smtp_out: str = ""
     smtp_await_auth: bool = false
     smtp_in_data: bool = false
@@ -1161,6 +1167,8 @@ priv service SentTestScript {
     fn reset(mode: SentTestMode)
     fn set_mode(mode: SentTestMode)
     fn seed_sent(raw: str)
+    fn set_drafts(rows: Vec<SentTestMsg>, validity: u32)
+    fn set_draft_special(special: bool)
     fn open_imap()
     fn open_smtp()
     fn write_imap(bytes: [u8])
@@ -1238,6 +1246,25 @@ priv fn st_finish_append(mut st: SentTestState) {
     }
 }
 
+/// Membership in a sequence set without expanding unbounded UID ranges.
+priv fn st_for_uid(spec: str, uid: u32, top: u32) -> bool {
+    for part in spec.split(",") {
+        let colon = std.bytes.find_byte(part, 0, part.len(), ':')
+        if colon == part.len() {
+            let n = if part == "*" { top.to_u64() } else { std.num.parse_u64(part) ?? 0 }
+            if uid.to_u64() == n { return true }
+        } else {
+            let left = part[0..colon]
+            let right = part[colon + 1..part.len()]
+            let lo = if left == "*" { top.to_u64() } else { std.num.parse_u64(left) ?? 0 }
+            let hi = if right == "*" { top.to_u64() } else { std.num.parse_u64(right) ?? 0 }
+            let n = uid.to_u64()
+            if (n >= lo && n <= hi) || (n >= hi && n <= lo) { return true }
+        }
+    }
+    false
+}
+
 priv fn st_imap_line(mut st: SentTestState, line: str) {
     if st.imap_await_auth {
         st.imap_await_auth = false
@@ -1272,6 +1299,10 @@ priv fn st_imap_line(mut st: SentTestState, line: str) {
         } else if st.mode != .NoSentFolder {
             st.imap_out.push("* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"\r\n")
         }
+        if st.drafts_enabled {
+            let hint = if st.draft_special { " \\Drafts" } else { "" }
+            st.imap_out.push("* LIST (\\HasNoChildren${hint}) \"/\" \"Drafts\"\r\n")
+        }
         if st.mode == .WithCustomSent {
             st.imap_out.push("* LIST (\\HasNoChildren) \"/\" \"Custom Sent\"\r\n")
         }
@@ -1279,8 +1310,24 @@ priv fn st_imap_line(mut st: SentTestState, line: str) {
         return
     }
     if words.starts_with("EXAMINE ") || words.starts_with("SELECT ") {
-        let count = st.sent_msgs.len()
-        st.imap_out.push("* FLAGS (\\Seen \\Flagged \\Deleted \\Draft)\r\n* ${count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 77] ok\r\n* OK [UIDNEXT ${st.imap_next_uid}] ok\r\n${tag} OK [READ-ONLY] done\r\n")
+        st.imap_selected = if words.ends_with("\"Drafts\"") { "Drafts" } else { "Sent" }
+        let count = if st.imap_selected == "Drafts" { st.draft_msgs.len() } else { st.sent_msgs.len() }
+        let validity = if st.imap_selected == "Drafts" { st.draft_validity } else { 77u32 }
+        let next_uid = if st.imap_selected == "Drafts" { st.draft_next_uid } else { st.imap_next_uid }
+        st.imap_out.push("* FLAGS (\\Seen \\Flagged \\Deleted \\Draft)\r\n* ${count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY ${validity}] ok\r\n* OK [UIDNEXT ${next_uid}] ok\r\n${tag} OK [READ-ONLY] done\r\n")
+        return
+    }
+    if words.starts_with("UID SEARCH UID ") {
+        let spec = words[15..words.len()]
+        let rows = if st.imap_selected == "Drafts" { st.draft_msgs.clone() } else { st.sent_msgs.clone() }
+        let top: u32 = 0
+        for m in rows { if m.uid > top { top = m.uid } }
+        let line_out = "* SEARCH"
+        for m in rows {
+            if st_for_uid(spec, m.uid, top) { line_out.push(" ${m.uid}") }
+        }
+        line_out.push("\r\n${tag} OK SEARCH completed\r\n")
+        st.imap_out.push(line_out)
         return
     }
     if words.starts_with("UID SEARCH HEADER Message-ID ") {
@@ -1300,7 +1347,8 @@ priv fn st_imap_line(mut st: SentTestState, line: str) {
             raw_q.clone()
         }
         let line_out = "* SEARCH"
-        for m in st.sent_msgs {
+        let rows = if st.imap_selected == "Drafts" { st.draft_msgs.clone() } else { st.sent_msgs.clone() }
+        for m in rows {
             if m.raw.contains(q) { line_out.push(" ${m.uid}") }
         }
         line_out.push("\r\n${tag} OK SEARCH completed\r\n")
@@ -1308,18 +1356,38 @@ priv fn st_imap_line(mut st: SentTestState, line: str) {
         return
     }
     if words.starts_with("UID FETCH ") {
-        let rest = words[10..words.len()].clone()
+        let rest = words[10..words.len()]
         let sp2 = std.bytes.find_byte(rest, 0, rest.len(), ' ')
-        let uid_s = if sp2 < rest.len() { rest[0..sp2].clone() } else { rest }
-        let want: u32 = 0
-        for k in 0..uid_s.len() {
-            let b = uid_s.byte(k)
-            if b >= '0' && b <= '9' { want = want * 10 + (b - '0').to_u32() }
-        }
-        for i in 0..st.sent_msgs.len() {
-            if st.sent_msgs[i].uid == want {
-                let raw = st.sent_msgs[i].raw.clone()
-                st.imap_out.push("* ${i + 1} FETCH (UID ${want} FLAGS (\\Seen) BODY[]<0> {${raw.len()}}\r\n${raw})\r\n")
+        let spec = rest[0..sp2]
+        let attrs = rest[sp2 + 1..rest.len()]
+        let draft = st.imap_selected == "Drafts"
+        let rows = if draft { st.draft_msgs.clone() } else { st.sent_msgs.clone() }
+        let top: u32 = 0
+        for m in rows { if m.uid > top { top = m.uid } }
+        let flags = if draft { "\\Draft" } else { "\\Seen" }
+        for i in 0..rows.len() {
+            let uid = rows[i].uid
+            if !st_for_uid(spec, uid, top) { continue }
+            if attrs.contains("BODY.PEEK") {
+                let raw = rows[i].raw.clone()
+                let sz = raw.len()
+                let lt = std.bytes.find_byte(attrs, 0, attrs.len(), '<')
+                let off: u64 = 0
+                let want: u64 = sz
+                if lt < attrs.len() {
+                    let dot = std.bytes.find_byte(attrs, lt + 1, attrs.len(), '.')
+                    let gt = std.bytes.find_byte(attrs, lt + 1, attrs.len(), '>')
+                    if dot < gt && gt < attrs.len() {
+                        off = std.num.parse_u64(attrs[lt + 1..dot]) ?? 0
+                        want = std.num.parse_u64(attrs[dot + 1..gt]) ?? sz
+                    }
+                }
+                let from = if off > sz { sz } else { off }
+                let stop = if want > sz - from { sz } else { from + want }
+                let part = raw[from..stop]
+                st.imap_out.push("* ${i + 1} FETCH (UID ${uid} FLAGS (${flags}) INTERNALDATE \"01-Jan-2024 00:00:00 +0000\" RFC822.SIZE ${sz} BODY[]<${off}> {${part.len()}}\r\n${part})\r\n")
+            } else {
+                st.imap_out.push("* ${i + 1} FETCH (UID ${uid} FLAGS (${flags}))\r\n")
             }
         }
         st.imap_out.push("${tag} OK FETCH completed\r\n")
@@ -1399,8 +1467,23 @@ priv layer SentTestScripted: SentTestScript {
             st.sent_msgs.push(SentTestMsg { uid, raw: copy.clone() })
         })
     }
+    fn set_drafts(rows: Vec<SentTestMsg>, validity: u32) {
+        state.with_mutex(|mut st: SentTestState| {
+            st.drafts_enabled = true
+            st.draft_validity = validity
+            st.draft_msgs = []
+            for m in rows {
+                st.draft_msgs.push(SentTestMsg { uid: m.uid, raw: m.raw.clone() })
+                if m.uid >= st.draft_next_uid { st.draft_next_uid = m.uid + 1 }
+            }
+        })
+    }
+    fn set_draft_special(special: bool) {
+        state.with_mutex(|mut st: SentTestState| { st.draft_special = special })
+    }
     fn open_imap() {
         state.with_mutex(|mut st: SentTestState| {
+            st.imap_selected = ""
             st.imap_opens += 1
             st.imap_drop = false
             st.imap_await_auth = false
@@ -2069,4 +2152,264 @@ test "Move to menu offers Inbox outside Inbox and Message menu toggles Spam/Not 
     let m_inbox = mbar_masks(s)
     assert (m_inbox.on & mbar_bit(MBAR_SPAM)) != 0
     assert (m_inbox.other & mbar_bit(MBAR_SPAM)) == 0
+}
+
+/// The same RFC identity and Date on both devices, differing only in body.
+priv fn st_remote_draft(body: str) -> str {
+    st_remote_draft_details(body, "bob@example.com", "Hello")
+}
+
+priv fn st_remote_draft_details(body: str, to: str, subject: str) -> str {
+    "From: alice@example.com\r\nTo: ${to}\r\nMessage-ID: <remote-draft@example.com>\r\nSubject: ${subject}\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}\r\n"
+}
+
+/// The server advertises no SPECIAL-USE Drafts role, but the owner explicitly
+/// assigned this exact selectable folder in Crypt. Never broaden write paths.
+priv fn st_assign_drafts(mut db: sqlite.Db, now: u64) needs { sqlite.SqliteSys }
+    fails { sqlite.SqliteError, post.Fault } {
+    let key = post.sha256_hex("Drafts")
+    let source: Vec<post.Place> = [post.Place { key: key.clone(), remote: "Drafts", name: "Drafts", role: .Custom, delimiter: .Some("/") }]
+    let _ = post.sync_places(mut db, "acct", source.clone(), false, now)?
+    post.exec(mut db, "UPDATE imap_filing SET assigned='drafts' WHERE account='acct' AND place=?1", [.Text(key.clone())])?
+    let _ = post.sync_places(mut db, "acct", source, false, now)?
+    assert post.place_for_role(mut db, "acct", .Drafts)? == .Some(key)
+}
+
+/// Freeze a claimed send whose authoritative provider copy was at UID 10.
+priv fn st_queue_guarded(mut db: sqlite.Db, now: u64, raw: str, known: bool) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let key = post.sha256_hex("Drafts")
+    let _ = post.sync_places(mut db, "acct", [
+        post.Place { key: key.clone(), remote: "Drafts", name: "Drafts", role: .Drafts, delimiter: .Some("/") },
+    ], false, now - 60_000)?
+    let id = st_queue_due(mut db, "guard-draft", now)?
+    let entry = "${key}:77:10"
+    let look = "[\"Hello\",[\"bob@example.com\"],${now - 60_000},\"remote-draft@example.com\"]"
+    post.exec(mut db, "INSERT INTO draft_continues(account, entry, draft, look, made_ms) VALUES ('acct',?1,'guard-draft',?2,?3)",
+        [.Text(entry.clone()), .Text(look), .UInt(now - 60_000)])?
+    let snap = provider.draft_snapshot(std.bytes.of_str(raw))
+    post.exec(mut db, "INSERT INTO draft_remote(draft, account, state, mid, server, entry, saved_remote, saved_size, saved_hash, saved_rev, saved_ms)
+        VALUES ('guard-draft','acct','saved','remote-draft@example.com',?1,?1,'Drafts',?2,?3,1,?4)",
+        [.Text(entry.clone()), .UInt(if known { snap.size } else { 0u64 }), .Text(if known { snap.sha256.clone() } else { "" }), .UInt(now - 60_000)])?
+    id
+}
+
+test "#42 exact IMAP draft send guard releases only unchanged known bytes" {
+    // All scenarios go through the native delivery entry point with a synthetic
+    // SMTP wire. Neither an empty Sent lookup nor a surviving obsolete UID
+    // can release a frozen parcel carrying the old body.
+    for scenario in 0..9 {
+        provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+            SentTestScript.reset(.AppendWithUid)
+            let before = st_remote_draft("Plain body")
+            let after = st_remote_draft("Edited elsewhere")
+            let rows: Vec<SentTestMsg> = match scenario {
+                0 | 4 | 6 | 8 => [SentTestMsg { uid: 10, raw: before.clone() }],
+                1 => [SentTestMsg { uid: 11, raw: after.clone() }],
+                2 => [SentTestMsg { uid: 10, raw: after.clone() }],
+                5 => [SentTestMsg { uid: 11, raw: after.clone() }, SentTestMsg { uid: 12, raw: after.clone() }],
+                7 => [SentTestMsg { uid: 10, raw: before.clone() }, SentTestMsg { uid: 11, raw: after.clone() }],
+                _ => [],
+            }
+            // Cases: unchanged, replaced (same count), edited in place,
+            // disappeared, different epoch, ambiguous replacement, no snapshot,
+            // or append-before-delete with both old and new UIDs present.
+            SentTestScript.set_drafts(rows, if scenario == 4 { 78u32 } else { 77u32 })
+            let now = wall_ms()
+            let login = st_login(true, "imap.example.com", "smtp.example.com")
+            let db = st_setup_db(login, true, now)?
+            defer { sqlite.Db.close(move db) ?? () }
+            let id = st_queue_guarded(mut db, now, before, scenario != 6)?
+            if scenario == 8 {
+                SentTestScript.set_draft_special(false)
+                st_assign_drafts(mut db, now - 60_000)?
+            }
+            let result = Transfer {}
+            deliver_smtp(mut db, login, mut result)?
+            if scenario == 0 || scenario == 8 {
+                assert SentTestScript.smtp_sends() == 1 && result.delivered == 1
+                assert post.dl_state(mut db, id)?.state == .Accepted
+            } else {
+                assert SentTestScript.smtp_sends() == 0 && result.delivered == 0
+                assert post.dl_state(mut db, id)?.state == .Held
+                assert post.find_text(mut db, "SELECT body FROM drafts WHERE id='guard-draft'", [])? == .Some("Plain body")
+            }
+        }
+    }
+}
+
+test "#42 genuine Sent elsewhere refusal does not send stale draft again" {
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let before = st_remote_draft("Plain body")
+        SentTestScript.set_drafts([], 77)
+        SentTestScript.seed_sent(before)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_guarded(mut db, now, before, true)?
+        let result = Transfer {}
+        deliver_smtp(mut db, login, mut result)?
+        assert SentTestScript.smtp_sends() == 0 && result.delivered == 0
+        assert post.dl_state(mut db, id)?.state == .Rejected
+        assert (post.find_text(mut db, "SELECT failure FROM outbox WHERE id=?1", [.Int(id)])? ?? "").contains("SentElsewhere")
+    }
+}
+
+/// Continue a real provider draft through the native pull and store command path.
+priv fn st_continue_remote(mut db: sqlite.Db, login: SignIn, now: u64) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let loaded = transfer_mail(mut db, login, true)?
+    assert loaded.complete
+    let entry = "${post.sha256_hex("Drafts")}:77:10"
+    let wire = post.run(mut db, "{\"ContinueDraft\":{\"account\":\"acct\",\"entry\":${std.json.encode(entry)}}}", now)?
+    assert wire.contains("\"Draft\"")
+    let .Some(id) = post.find_text(mut db, "SELECT draft FROM draft_continues WHERE account='acct' AND entry=?1", [.Text(entry)])? else { fail post.invalid() }
+    id
+}
+
+priv fn st_edit_draft(mut db: sqlite.Db, id: str, now: u64) needs { sqlite.SqliteSys }
+    fails { sqlite.SqliteError, post.Fault } {
+    let wire = post.run(mut db, "{\"SaveDraft\":{\"id\":${std.json.encode(id)},\"revision\":1,\"fields\":{\"to\":[\"bob@example.com\"],\"cc\":[],\"bcc\":[],\"request_read_receipt\":false,\"subject\":\"Hello\",\"body\":\"Local edit\"}}}", now)?
+    assert wire.contains("\"Draft\"")
+}
+
+test "#42 native IMAP replacement proof and local draft reconciliation preserve user edits" {
+    for scenario in 0..10 {
+        provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+            SentTestScript.reset(.AppendWithUid)
+            let original = st_remote_draft("Plain body")
+            let edited = match scenario {
+                7 => st_remote_draft_details("Edited elsewhere", "carol@example.com", "Updated subject"),
+                // A server-side search match is not a proof of a unique RFC identity.
+                8 => "From: alice@example.com\r\nTo: bob@example.com\r\nMessage-ID: <remote-draft@example.com>\r\nMessage-ID: <remote-draft@example.com>\r\nSubject: Hello\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nEdited elsewhere\r\n",
+                // A valid attachment is still not an automatically adoptable plain-text edit.
+                9 => "From: alice@example.com\r\nTo: bob@example.com\r\nMessage-ID: <remote-draft@example.com>\r\nSubject: Hello\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"draft-boundary\"\r\n\r\n--draft-boundary\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nEdited elsewhere\r\n--draft-boundary\r\nContent-Type: text/plain; name=\"note.txt\"\r\nContent-Disposition: attachment; filename=\"note.txt\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--draft-boundary--\r\n",
+                _ => st_remote_draft("Edited elsewhere"),
+            }
+            SentTestScript.set_drafts([SentTestMsg { uid: 10, raw: original.clone() }], 77)
+            let now = wall_ms()
+            let login = st_login(true, "imap.example.com", "smtp.example.com")
+            login.folder = "Drafts"
+            let db = st_setup_db(login, true, now)?
+            defer { sqlite.Db.close(move db) ?? () }
+            if scenario == 7 {
+                SentTestScript.set_draft_special(false)
+                st_assign_drafts(mut db, now - 60_000)?
+            }
+            let id = st_continue_remote(mut db, login, now)?
+            assert post.get_int(mut db, "SELECT revision FROM drafts WHERE id=?1", [.Text(id.clone())])? == 1
+            let body = post.find_text(mut db, "SELECT body FROM drafts WHERE id=?1", [.Text(id.clone())])? ?? ""
+            assert body.contains("Plain body")
+            if scenario == 1 { st_edit_draft(mut db, id, now + 1)? }
+            let page = post.imap_draft_probes(mut db, "acct", "", 1)?
+            assert page.probes.len() == 1
+            let probe = page.probes[0].clone()
+            assert probe.uid == 10 && probe.validity == 77 && probe.mid == "remote-draft@example.com"
+            // A local edit racing the provider lookup invalidates its old revision
+            // fence rather than being overwritten by the fetched body.
+            if scenario == 5 { st_edit_draft(mut db, id, now + 1)? }
+            let rows: Vec<SentTestMsg> = match scenario {
+                2 => [SentTestMsg { uid: 11, raw: edited.clone() }, SentTestMsg { uid: 12, raw: edited.clone() }],
+                3 => [],
+                6 => [SentTestMsg { uid: 10, raw: original.clone() }, SentTestMsg { uid: 11, raw: edited.clone() }],
+                _ => [SentTestMsg { uid: 11, raw: edited.clone() }],
+            }
+            SentTestScript.set_drafts(rows, if scenario == 4 { 78u32 } else { 77u32 })
+            let link = provider.imap_open(login_server(login), login_auth(login.username, login.secret, login.oauth), provider.WireLimits {}, provider.ImapLimits {})?
+            defer provider.ImapLink.close(move link)
+            let changed = try { reconcile_imap_draft(mut db, mut link, probe, now + 2)? } catch {
+                provider.ProviderError.InvalidCheckpoint => false,
+                _ => ?,
+            }
+            let rev = post.get_int(mut db, "SELECT revision FROM drafts WHERE id=?1", [.Text(id.clone())])?
+            let current = post.find_text(mut db, "SELECT body FROM drafts WHERE id=?1", [.Text(id.clone())])? ?? ""
+            let answer = post.run(mut db, "{\"GetDraft\":${std.json.encode(id)}}", now + 3)?
+            if scenario == 0 || scenario == 7 {
+                // The only unique, clean, same-epoch replacement is adopted, with
+                // a new revision and provider key. The server is never written.
+                assert changed && rev == 2 && current.contains("Edited elsewhere")
+                assert post.find_text(mut db, "SELECT entry FROM draft_continues WHERE draft=?1", [.Text(id.clone())])? == .Some("${post.sha256_hex("Drafts")}:77:11")
+                assert answer.contains("\"Saved\":{\"revision\":2")
+                if scenario == 7 {
+                    assert answer.contains("Updated subject") && answer.contains("carol@example.com")
+                }
+            } else if scenario == 1 {
+                assert changed && rev == 2 && current == "Local edit"
+                assert answer.contains("\"Conflict\"")
+            } else if scenario == 2 || scenario == 8 || scenario == 9 {
+                assert changed && rev == 1 && current == body
+                assert answer.contains("\"Conflict\"")
+            } else if scenario == 3 {
+                assert changed && rev == 1 && current == body
+                assert answer.contains("\"Conflict\"")
+            } else if scenario == 4 || scenario == 6 {
+                assert !changed && rev == 1 && current == body
+            } else {
+                assert !changed && rev == 2 && current == "Local edit"
+            }
+            assert SentTestScript.smtp_sends() == 0 && SentTestScript.append_count() == 0
+        }
+    }
+}
+
+test "#42 unresolved replacement conflict can recover without duplicate SMTP submission" {
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let original = st_remote_draft("Plain body")
+        let edited = st_remote_draft("Edited elsewhere")
+        SentTestScript.set_drafts([SentTestMsg { uid: 10, raw: original.clone() }], 77)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        login.folder = "Drafts"
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_continue_remote(mut db, login, now)?
+        let page = post.imap_draft_probes(mut db, "acct", "", 1)?
+        assert page.probes.len() == 1
+        SentTestScript.set_drafts([SentTestMsg { uid: 11, raw: edited.clone() }, SentTestMsg { uid: 12, raw: edited.clone() }], 77)
+        {
+            let link = provider.imap_open(login_server(login), login_auth(login.username, login.secret, login.oauth), provider.WireLimits {}, provider.ImapLimits {})?
+            defer provider.ImapLink.close(move link)
+            assert reconcile_imap_draft(mut db, mut link, page.probes[0].clone(), now + 1)?
+        }
+        assert post.find_text(mut db, "SELECT state FROM draft_remote WHERE draft=?1", [.Text(id.clone())])? == .Some("conflict")
+        assert post.find_text(mut db, "SELECT other FROM draft_remote WHERE draft=?1", [.Text(id.clone())])? == .Some("")
+        // A pending send cannot bypass an unresolved identity conflict, even
+        // when Sent is empty; retract it before requesting a fresh proof.
+        let attempt = post.run(mut db, "{\"SendLater\":{\"id\":${std.json.encode(id)},\"revision\":1,\"at_ms\":${now - 1}}}", now - 60_000)?
+        if attempt.contains("\"Submission\"") {
+            let .Some(op) = post.find_int(mut db, "SELECT id FROM outbox WHERE draft=?1", [.Text(id.clone())])? else { fail post.invalid() }
+            let result = Transfer {}
+            deliver_smtp(mut db, login, mut result)?
+            assert SentTestScript.smtp_sends() == 0 && result.delivered == 0
+            assert post.dl_state(mut db, op)?.state == .Held
+            let undone = post.run(mut db, "{\"UndoSend\":${op}}", now + 2)?
+            assert undone.contains("\"Draft\"")
+        } else {
+            // Rejecting the unresolved send at its entry point is also safe.
+            assert attempt.contains("\"err\"")
+            assert !post.has_row(mut db, "SELECT 1 FROM outbox WHERE draft=?1", [.Text(id.clone())])?
+        }
+        SentTestScript.set_drafts([SentTestMsg { uid: 11, raw: edited.clone() }], 77)
+        let retry = post.imap_draft_probes(mut db, "acct", "", 1)?
+        assert retry.probes.len() == 1
+        {
+            let link = provider.imap_open(login_server(login), login_auth(login.username, login.secret, login.oauth), provider.WireLimits {}, provider.ImapLimits {})?
+            defer provider.ImapLink.close(move link)
+            assert reconcile_imap_draft(mut db, mut link, retry.probes[0].clone(), now + 3)?
+        }
+        assert post.get_int(mut db, "SELECT revision FROM drafts WHERE id=?1", [.Text(id.clone())])? == 2
+        assert (post.find_text(mut db, "SELECT body FROM drafts WHERE id=?1", [.Text(id.clone())])? ?? "").contains("Edited elsewhere")
+        assert SentTestScript.smtp_sends() == 0
+        // Only a new explicit send of the newly adopted revision may leave.
+        let sent = post.run(mut db, "{\"SendLater\":{\"id\":${std.json.encode(id)},\"revision\":2,\"at_ms\":${now - 1}}}", now - 60_000)?
+        assert sent.contains("\"Submission\"")
+        let result = Transfer {}
+        deliver_smtp(mut db, login, mut result)?
+        assert SentTestScript.smtp_sends() == 1 && result.delivered == 1
+        assert post.get_int(mut db, "SELECT count(*) FROM outbox WHERE draft=?1 AND state='accepted'", [.Text(id.clone())])? == 1
+    }
 }

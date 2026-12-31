@@ -19,6 +19,10 @@ pub fn init_sent_check(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sql
 @derive(Eq)
 pub struct SentCopy {
     key: str
+    /// A positive authorization requires the exact durable snapshot, not merely a Draft flag.
+    size: u64 = 0
+    hash: str = ""
+    mid: str = ""
     place: str = ""
     remote: str = ""
     validity: u32 = 0
@@ -65,7 +69,7 @@ pub enum SentVerdict {
 }
 
 /// A parsed IMAP copy key: `<place>:<validity>:<uid>`.
-priv struct se_ImapKey {
+struct se_ImapKey {
     place: str
     validity: u32
     uid: u32
@@ -95,7 +99,7 @@ priv fn se_u32(text: str, from: u64, to: u64, max: u64) -> Option<u32> {
 }
 
 /// Parses `key` from the right as `<place>:<validity>:<uid>` (`place` may hold colons).
-priv fn se_imap_key(key: str) -> Option<se_ImapKey> {
+fn se_imap_key(key: str) -> Option<se_ImapKey> {
     let .Some(c2) = se_last_colon(key, key.len()) else { return .None }
     let .Some(uid) = se_u32(key, c2 + 1, key.len(), 4294967294) else { return .None }
     let .Some(c1) = se_last_colon(key, c2) else { return .None }
@@ -106,7 +110,7 @@ priv fn se_imap_key(key: str) -> Option<se_ImapKey> {
 
 /// Normalizes `raw` (trimmed, one enclosing `<…>` pair stripped) and adds it to `mids` once when
 /// it is 1..=254 visible ASCII bytes (`0x21..=0x7e`) with none of `< > " \`.
-priv fn se_push_mid(mut mids: Vec<str>, raw: str) {
+fn se_push_mid(mut mids: Vec<str>, raw: str) {
     let trimmed: str = raw.trim()
     let tlen: u64 = trimmed.len()
     let id: str = if tlen >= 2 && trimmed.byte(0) == '<' && trimmed.byte(tlen - 1) == '>' {
@@ -205,13 +209,14 @@ priv fn se_plan(mut db: sqlite.Db, id: i64, attempt: i64) -> SentPlan needs { sq
         }
     }
     let keys: Vec<str> = []
-    let candidates: Vec<str> = [link_entry, record.entry.clone(), record.other.clone()]
+    let candidates: Vec<str> = [link_entry.clone(), record.entry.clone(), record.other.clone()]
     for k in candidates {
         if k.len() > 0 && !keys.contains(k) { keys.push(k.clone()) }
     }
     let gmail: bool = kind == RemoteKind.Gmail
     let gmail_draft: str = if gmail { record.server.clone() } else { "" }
     let copies: Vec<SentCopy> = []
+    let effective_drafts = if gmail { "" } else { place_for_role(mut db, account, PlaceRole.Drafts)? ?? "" }
     for key in keys {
         let copy: SentCopy = SentCopy { key: key.clone() }
         if !gmail {
@@ -219,11 +224,34 @@ priv fn se_plan(mut db: sqlite.Db, id: i64, attempt: i64) -> SentPlan needs { sq
                 let remote: Option<str> = find_text(mut db,
                     "SELECT remote FROM places WHERE account = ?1 AND key = ?2 AND role = 'drafts' AND remote <> ''",
                     [.Text(account.clone()), .Text(parsed.place.clone())])?
-                if remote is .Some(name) {
+                if remote is .Some(name) && parsed.place == effective_drafts && !imap_place_absent(mut db, account, parsed.place)? {
                     copy.place = parsed.place.clone()
                     copy.remote = name.clone()
                     copy.validity = parsed.validity
                     copy.uid = parsed.uid
+                    // Only the authoritative, unconflicted continued copy may
+                    // authorize SMTP. Other keys survive as Sent evidence only.
+                    if (record.state is .Saved | .Off) && record.entry == key && link_entry == key &&
+                        record.saved_remote == name && record.hash != "" && record.size > 0 && !record.uncertain && record.claim is .None && !record.keep {
+                        copy.size = record.size
+                        copy.hash = record.hash.clone()
+                        let exact_mids: Vec<str> = []
+                        se_push_mid(mut exact_mids, record.mid)
+                        if exact_mids.len() == 1 { copy.mid = exact_mids[0].clone() }
+                    } else if (record.id == 0 || (record.state is .Local | .Off) && record.entry == "" && !record.uncertain && record.claim is .None && !record.keep) && key == link_entry {
+                        let rid = find_int(mut db, "SELECT m.rid FROM messages m JOIN message_source s ON s.rid=m.rid WHERE m.account=?1 AND m.id=?2 AND length(s.raw) BETWEEN 1 AND 67108864",
+                            [.Text(account.clone()), .Text(key.clone())])?
+                        if rid is .Some(row) {
+                            let source = source_bytes(mut db, row)?
+                            copy.size = source.len()
+                            copy.hash = sha256_hex(source)
+                            if letter.decode(source) is .Some(original) {
+                                let exact_mids: Vec<str> = []
+                                se_push_mid(mut exact_mids, original.id)
+                                if exact_mids.len() == 1 { copy.mid = exact_mids[0].clone() }
+                            }
+                        }
+                    }
                 }
             }
         }

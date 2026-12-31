@@ -754,7 +754,12 @@ priv fn sy_apply_mail(mut db: sqlite.Db, kind: RemoteKind, account: str, place: 
     // A matching Message-ID in incoming mail is not a delivery receipt.
     let box_word: str = sy_mail_box_word(kind, place, m.places, place_ranks)
     let sent = box_word == "sent" && m.mid.len() > 0
-    let linked_rid: Option<i64> = sy_find_link_rid(mut db, account, m, sent)?
+    // An IMAP Draft is mutable across UID replacement. Even identical
+    // Message-ID/Date/From do not identify its bytes. Store each UID's own
+    // source rather than linking a changed Draft body to the old message.
+    let linked_rid: Option<i64> = if kind == RemoteKind.Imap && box_word == "drafts" {
+        message_rid(mut db, account, m.key)?
+    } else { sy_find_link_rid(mut db, account, m, sent)? }
     if linked_rid is .Some(rid) {
         let labels: Vec<str> = if kind == RemoteKind.Gmail { sy_clone_strs(m.places) } else { [] }
         let _ = copy_add(mut db, account, m.key, rid, place, epoch, SyncSeen { uid: m.uid, unread: m.unread, starred: m.starred }, labels)?

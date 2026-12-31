@@ -248,9 +248,15 @@ fn dj_target_save(mut db: sqlite.Db, account: str, row: dj_Row) -> DraftTarget n
         target.look = st.text(1)?
     }
     if row.state is .Conflict && row.keep {
-        target.server = row.server.clone()
-        target.known = row.other.clone()
-        target.known_ms = row.remote_ms
+        if remote_kind(mut db, account)? == .Some(RemoteKind.Imap) && row.other != "" {
+            // The chosen replacement was read into its own immutable raw source.
+            // A save probes that exact UID/hash again, never the vanished old one.
+            target = DraftTarget { entry: row.other.clone(), server: row.other.clone(), known_ms: row.remote_ms }
+        } else {
+            target.server = row.server.clone()
+            target.known = row.other.clone()
+            target.known_ms = row.remote_ms
+        }
     }
     dj_locate(mut db, account, mut target)?
     target

@@ -141,6 +141,7 @@ enum SentciSearchStage {
     Start
     Selecting
     Searching
+    CheckingEmpty
     Reading
     Done
 }
@@ -153,6 +154,8 @@ pub struct ImapSentSearch {
     limit: u32
     stage: SentciSearchStage = .Start
     epoch: ImapEpoch = ImapEpoch { mailbox: "", validity: 0 }
+    /// Original count from EXAMINE, needed to prove an omitted empty SEARCH.
+    exists: u32 = 0
     /// The bounded set of matching UIDs, highest first.
     uids: Vec<u32> = []
     /// Index of the UID being read.
@@ -218,6 +221,16 @@ priv fn sentci_take(mut f: ImapSentSearch, done: ImapDone) fails { ProviderError
     if listed { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
 }
 
+/// The omitted-result workaround is only for a whole-mailbox, single Message-ID query:
+/// require a valid inverse result covering the original unchanged mailbox count. Never
+/// infer absence from a tagged completion alone: callers use absence in draft/send safety.
+priv fn sentci_empty_stable(f: ImapSentSearch, s: ImapSession, done: ImapDone) -> bool {
+    if done.skipped > 0 || done.expunged || done.vanished.len() > 0 || done.search_mailbox_changed { return false }
+    let .Some(box_state) = s.mailbox() else { return false }
+    box_state.name == f.epoch.mailbox && box_state.validity == f.epoch.validity &&
+        !box_state.uid_not_sticky && box_state.exists == f.exists
+}
+
 /// Yield `.None` while waiting and the result once. For limit 1:
 ///
 ///     C: A7 EXAMINE "Sent"
@@ -234,7 +247,9 @@ priv fn sentci_take(mut f: ImapSentSearch, done: ImapDone) fails { ProviderError
 /// One head above, `truncated` for `* SEARCH 6 7`. None for `* 0 EXISTS` (stop at A7),
 /// `* SEARCH` (stop at A8) or `A9 OK done` alone (gone since SEARCH). A UID returned
 /// without usable bytes fails the lookup. With more matches in budget, repeat A9 once per
-/// UID, highest first, advancing the tag.
+/// UID, highest first, advancing the tag. A tagged-only Message-ID result instead asks
+/// UID SEARCH NOT HEADER Message-ID, and reports empty only when that explicit result
+/// covers the unchanged original mailbox.
 pub fn ImapSentSearch.step(mut f: ImapSentSearch, mut s: ImapSession) -> Option<SentFound> fails { ProviderError } {
     while true {
         match f.stage {
@@ -256,13 +271,23 @@ pub fn ImapSentSearch.step(mut f: ImapSentSearch, mut s: ImapSession) -> Option<
                     return .Some(SentFound {})
                 }
                 f.epoch = ImapEpoch { mailbox: f.mailbox.clone(), validity: mailbox.validity }
+                f.exists = mailbox.exists
                 s.uid_search_query(f.epoch, [], f.query)?
                 f.stage = .Searching
             },
             .Searching => {
                 let .Some(done) = sentci_wait(mut s)? else { return .None }
                 done.check()?
-                if done.skipped > 0 || !done.saw_search { fail .Provider(ProviderFailure.reply("IMAP SEARCH", "SEARCH")) }
+                if done.skipped > 0 { fail .Provider(ProviderFailure.reply("IMAP SEARCH", "SEARCH")) }
+                if !done.saw_search {
+                    let id_query: ImapQuery = ImapQuery { message_id: f.query.message_id.clone() }
+                    if f.query.message_id == "" || f.query != id_query || !sentci_empty_stable(f, s, done) {
+                        fail .Provider(ProviderFailure.reply("IMAP SEARCH", "SEARCH"))
+                    }
+                    s.uid_search_not_message_id(f.epoch, f.query.message_id)?
+                    f.stage = .CheckingEmpty
+                    return .None
+                }
                 let n: u64 = done.ids.len()
                 let limit: u64 = f.limit.to_u64()
                 f.found.truncated = n > limit
@@ -271,6 +296,15 @@ pub fn ImapSentSearch.step(mut f: ImapSentSearch, mut s: ImapSession) -> Option<
                     f.uids.push(done.ids[n])
                 }
                 return sentci_next(mut f, mut s)?
+            },
+            .CheckingEmpty => {
+                let .Some(done) = sentci_wait(mut s)? else { return .None }
+                done.check()?
+                if !done.saw_search || !sentci_empty_stable(f, s, done) || done.ids.len() != f.exists.to_u64() {
+                    fail .Provider(ProviderFailure.reply("IMAP SEARCH", "SEARCH"))
+                }
+                f.stage = .Done
+                return .Some(SentFound {})
             },
             .Reading => {
                 let .Some(done) = sentci_wait(mut s)? else { return .None }

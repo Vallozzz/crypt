@@ -81,6 +81,7 @@ fn wire_duplicate(a: ReqKind, b: ReqKind) -> bool {
         }
         .DraftRows { account } => b is .DraftRows { account: other } && account == other
         .SaveDraft => b is .SaveDraft
+        .RefreshDraft { id, account, revision, edited_ms } => b is .RefreshDraft { id: other, account: owner, revision: rev, edited_ms: edited } && id == other && account == owner && revision == rev && edited_ms == edited
         .ContinueDraft { account, entry, .. } => {
             if b is .ContinueDraft { account: other, entry: same, .. } { return account == other && entry == same }
             false
@@ -400,7 +401,7 @@ pub fn wire_command(s: Shell, r: Req) -> str {
             let sender = if account == "" && mode == Mode.New { std.json.encode(red_account(s)) } else { std.json.encode(account) }
             "{\"BeginDraft\":{\"from\":null,\"account\":${sender},\"mode\":${name},\"parent\":${wire_optional(parent)}}}"
         }
-        .GetDraft { id, .. } => "{\"GetDraft\":${std.json.encode(id)}}"
+        .GetDraft { id, .. } | .RefreshDraft { id, .. } => "{\"GetDraft\":${std.json.encode(id)}}"
         .KeepDraft { id, revision, other } =>
             "{\"ResolveDraft\":{\"id\":${std.json.encode(id)},\"keep\":\"Local\",\"revision\":${revision},\"other_version\":${std.json.encode(other)}}}"
         .SaveDraft => wire_save_json(s.draft, s.dir.keep_copy)
@@ -463,6 +464,9 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
     if r.kind is .Screening { ask } { return screening_retired(mut s, ask) }
     if r.kind is .Suggest { ask } { return suggest_retired(mut s, ask) }
     if later_read(r.kind) is .Some(generation) { return !later_live(s, generation) }
+    if r.kind is .RefreshDraft { id, account, revision, edited_ms } {
+        return !wire_refresh_live(s, id, account, revision, edited_ms)
+    }
     if r.kind is .People { draft, edit, query } {
         return !people_active(s) || edit != s.draft.people.edit || query != s.draft.people.query || draft != s.draft.id
     }
@@ -532,7 +536,7 @@ pub fn wire_is_read(kind: ReqKind) -> bool {
         | .TaskPage { .. } | .FolderRead { .. } | .DraftRows { .. } | .Discover { .. }
         | .LaterPage { .. } | .LaterNames { .. } | .Files { .. } | .Look { .. }
         | .Beacon { .. } | .Jump { .. } | .DateJump { .. } | .Know { .. }
-        | .ExportVcard | .PickSearch { .. } | .Find { .. } | .GetDraft { .. }
+        | .ExportVcard | .PickSearch { .. } | .Find { .. } | .GetDraft { .. } | .RefreshDraft { .. }
         | .ContinueDraft { .. } => true
         _ => false
     }
@@ -1484,6 +1488,66 @@ fn wire_adopt(mut s: Shell, d: std.json.Value) -> bool {
     true
 }
 
+/// Read a newer saved revision only while the same editor remains clean. Marked IME text
+/// is not yet a dirty committed field, and must never be replaced by a remote refresh.
+fn wire_refresh_live(s: Shell, id: str, account: str, revision: i64, edited_ms: u64) -> bool {
+    s.draft.open && id != "" && s.draft.id == id && s.draft.account == account &&
+        s.draft.revision == revision && s.draft.edited_ms == edited_ms &&
+        !s.draft.dirty && !s.draft.conflict && !s.draft.busy_any() &&
+        s.file is .Idle && s.draft.after_save is .None && s.marking == ui.NO_KEY && !scribe.composing(s.draft.body) &&
+        s.draft.to.marked_line == "" && s.draft.cc.marked_line == "" &&
+        s.draft.bcc.marked_line == "" && s.draft.subject.marked_line == ""
+}
+
+fn wire_refresh_draft(mut s: Shell) {
+    let id = s.draft.id.clone()
+    let account = s.draft.account.clone()
+    let revision = s.draft.revision
+    let edited_ms = s.draft.edited_ms
+    if revision > 0 && wire_refresh_live(s, id, account, revision, edited_ms) {
+        request_quiet(mut s, .RefreshDraft { id, account, revision, edited_ms })
+    }
+}
+
+/// Unlike opening a new composer, a refresh replaces *all* stored fields, including empty
+/// ones. Never advance the local revision without taking the corresponding words. A stale
+/// editor that has typed meanwhile retains its original revision for the save/send guards.
+fn wire_refresh_adopt(mut s: Shell, d: std.json.Value, id: str, account: str, revision: i64, edited_ms: u64) -> bool {
+    if word(d, "id") != id || word(d, "account") != account { return false }
+    if !wire_refresh_live(s, id, account, revision, edited_ms) { return true }
+    let next = wire_signed(d, "revision")
+    if next < revision { return true }
+    s.draft.other_version = word(d, "other_version")
+    s.draft.status = wire_status(field(d, "server"))
+    if next == revision { return true }
+    let fields = field(d, "fields")
+    s.draft.revision = next
+    s.draft.from = word(d, "from")
+    s.draft.chose_from = false
+    s.draft.receipt = wire_flag(fields, "request_read_receipt")
+    s.draft.files = wire_files(field(d, "attachments"))
+    s.draft.mode = wire_draft_mode(word(d, "mode"), s.draft.mode)
+    s.draft.quote = word(d, "quote")
+    s.draft.thread = word(d, "thread")
+    s.draft.parent = word(d, "parent_id")
+    s.draft.to.set(wire_addresses(field(fields, "to")))
+    s.draft.cc.set(wire_addresses(field(fields, "cc")))
+    s.draft.bcc.set(wire_addresses(field(fields, "bcc")))
+    s.draft.bcc_open = s.draft.bcc.value != "" || s.draft.bcc_open
+    s.draft.subject.set(word(fields, "subject"))
+    scribe.set_text(mut s.draft.body, word(fields, "body"))
+    dismiss_people(mut s)
+    s.draft.fresh = false
+    s.draft.signature = ""
+    s.draft.unattached = Unattached {}
+    s.draft.fault = ""
+    s.draft.refused = 0
+    if s.focus == fid_to() || s.focus == fid_cc() || s.focus == fid_bcc() || s.focus == fid_subject() || s.focus == fid_body() {
+        s.focus_next = s.focus
+    }
+    true
+}
+
 /// Copy-on-conflict is opt-in. Never interpret an ordinary reply with an
 /// unfamiliar id as the draft the person was editing.
 fn wire_saved_copy(mut s: Shell, data: std.json.Value) -> bool {
@@ -1849,6 +1913,10 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value, manu
                 s.draft.other_version = ""
                 if !s.draft.dirty && !(s.draft.phase is .Saving) { s.draft.status = .PendingSync }
             }
+        }
+        .RefreshDraft { id, account, revision, edited_ms } => {
+            if tag != "Draft" || !object { return false }
+            return wire_refresh_adopt(mut s, data, id, account, revision, edited_ms)
         }
         .GetDraft { id } => {
             if tag != "Draft" || !object { return false }
@@ -2358,6 +2426,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             }
             said = true
         }
+        .RefreshDraft { .. } => return
         .GetDraft { .. } => {
             wire_begin_fault(mut s, words)
             said = true
@@ -2524,6 +2593,7 @@ fn wire_affects(threads: std.json.Value, key: Key) -> bool {
 /// are read; the list keeps its place.
 fn wire_changed(mut s: Shell, change: std.json.Value, all: bool) {
     wire_revision(mut s, change)
+    if all || wire_flag(change, "list") { wire_refresh_draft(mut s) }
     screening_changed(mut s, all || wire_flag(change, "list"), all)
     suggest_changed(mut s, all || wire_flag(change, "list"))
     if all {
@@ -2548,7 +2618,7 @@ fn wire_changed(mut s: Shell, change: std.json.Value, all: bool) {
         let key = s.reader.key.clone()
         request(mut s, .Reader { key })
     }
-    if all && s.palette.open && s.palette.mode is .Drafts {
+    if (all || wire_flag(change, "list")) && s.palette.open && s.palette.mode is .Drafts {
         request(mut s, .DraftRows { account: s.palette.draft_account.clone() })
     }
 }
@@ -2588,9 +2658,12 @@ pub fn wire_notice(mut s: Shell, frame: str) {
         wire_outgoing(mut s, field(root, "change"))
     } else if kind == "draft" {
         let change = field(root, "change")
-        if s.draft.id != "" && word(change, "id") == s.draft.id && !s.draft.dirty && !(s.draft.phase is .Saving) {
-            s.draft.other_version = word(change, "other_version")
-            s.draft.status = wire_status(field(change, "server"))
+        if s.draft.id != "" && word(change, "id") == s.draft.id {
+            if !s.draft.dirty && !s.draft.busy_any() {
+                s.draft.other_version = word(change, "other_version")
+                s.draft.status = wire_status(field(change, "server"))
+            }
+            wire_refresh_draft(mut s)
         }
     } else if kind == "stopped" {
         wire_down(mut s, false, false)

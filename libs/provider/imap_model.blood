@@ -314,6 +314,10 @@ pub struct ImapDone {
     /// Search: whether at least one untagged SEARCH or ESEARCH response arrived (including an
     /// explicit empty `* SEARCH`).
     saw_search: bool = false
+    /// SEARCH or FETCH received evidence that the selected mailbox changed while it ran.
+    /// Used when proving an omitted empty result or tracked draft replacement.
+    /// Ordinary SEARCH and FETCH callers need not interpret this evidence bit.
+    search_mailbox_changed: bool = false
     /// FETCH rows that arrived while the command ran, in order.
     fetched: Vec<ImapFetch> = []
     /// VANISHED sets that arrived while the command ran, "(EARLIER)" or live: UIDs that are no

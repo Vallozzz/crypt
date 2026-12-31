@@ -1,0 +1,231 @@
+/// Read-only identity evidence for a tracked IMAP draft whose UID may have been replaced.
+/// The application still decides whether the content and local revision are safe to adopt.
+namespace provider
+
+pub enum ImapDraftReplacement {
+    Present
+    /// A competing search result while the old UID still exists: defer reconciliation.
+    Competing
+    Missing
+    Ambiguous
+    Replacement { uid: u32, raw: ImapRaw }
+}
+
+/// Refuse unusually large folders rather than spend unbounded work on exact membership proof.
+priv const DRAFT_REPLACEMENT_MAX_MEMBERS: u64 = 512
+
+priv fn drp_wait(mut l: ImapLink, by: u64) -> ImapDone
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    loop {
+        if l.session.poll() is .Some(done) {
+            try { done.check()? } catch { e => fail imapd_refine(l, e) }
+            // An unreadable reply or live removal is not a stable snapshot.
+            if done.skipped != 0 || done.expunged || done.vanished.len() != 0 || done.search_mailbox_changed { fail .Protocol }
+            return done
+        }
+        if !l.session.busy() { fail imapd_cause(l) }
+        imapd_turn(mut l, by)
+    }
+}
+
+priv fn drp_select(mut l: ImapLink, place: ImapPlace, by: u64) -> ImapMailbox
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.session.select(place.mailbox, true)?
+    let done = drp_wait(mut l, by)?
+    let .Some(box) = done.mailbox else { fail .Protocol }
+    if box.name != place.mailbox || box.validity != place.validity || box.uid_not_sticky || !box.read_only {
+        fail .InvalidCheckpoint
+    }
+    box
+}
+
+priv fn drp_same(a: ImapMailbox, b: ImapMailbox) -> bool {
+    a.name == b.name && a.validity == b.validity && a.read_only && b.read_only &&
+        !a.uid_not_sticky && !b.uid_not_sticky && a.exists == b.exists &&
+        a.uid_next == b.uid_next && a.highest_modseq == b.highest_modseq
+}
+
+priv fn drp_still(l: ImapLink, box: ImapMailbox) fails { ProviderError } {
+    let .Some(current) = l.session.mailbox() else { fail .Protocol }
+    if !drp_same(box, current) { fail .InvalidCheckpoint }
+}
+
+/// The exact member set, not just a count and not an omitted UID FETCH row. UIDs are sorted
+/// and deduplicated by the session; a complete result must cover every selected message.
+priv fn drp_members(mut l: ImapLink, epoch: ImapEpoch, box: ImapMailbox, by: u64) -> Vec<u32>
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if box.exists.to_u64() > DRAFT_REPLACEMENT_MAX_MEMBERS { fail .Limit }
+    if box.exists == 0 { return [] }
+    l.session.uid_search(epoch, [ImapRange { lo: 1, hi: IMAP_STAR }])?
+    let done = drp_wait(mut l, by)?
+    drp_still(l, box)?
+    if !done.saw_search || done.ids.len() != box.exists.to_u64() { fail .Protocol }
+    for uid in done.ids {
+        if uid == 0 || uid == IMAP_STAR { fail .Protocol }
+        if box.uid_next is .Some(next) && uid >= next { fail .Protocol }
+    }
+    done.ids
+}
+
+priv fn drp_verify(mut l: ImapLink, place: ImapPlace, epoch: ImapEpoch, box: ImapMailbox, members: Vec<u32>, by: u64)
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    drp_still(l, box)?
+    let after = drp_select(mut l, place, by)?
+    if !drp_same(box, after) { fail .InvalidCheckpoint }
+    if drp_members(mut l, epoch, after, by)? != members { fail .InvalidCheckpoint }
+}
+
+priv fn drp_flags(mut l: ImapLink, epoch: ImapEpoch, uid: u32, by: u64) -> Option<bool>
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.session.uid_fetch_flags(epoch, [ImapRange { lo: uid, hi: uid }], 0)?
+    let done = drp_wait(mut l, by)?
+    let found: Option<bool> = .None
+    for row in done.fetched {
+        if row.uid != .Some(uid) { continue }
+        let .Some(flags) = row.flags else { fail .Protocol }
+        if !imap_has_flag(flags, "\\Draft") || imap_has_flag(flags, "\\Deleted") { return .Some(false) }
+        found = .Some(true)
+    }
+    found
+}
+
+priv fn drp_draft_flags(mut l: ImapLink, epoch: ImapEpoch, uid: u32, by: u64) -> bool
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let .Some(draft) = drp_flags(mut l, epoch, uid, by)? else { fail .InvalidCheckpoint }
+    draft
+}
+
+priv fn drp_raw(mut l: ImapLink, epoch: ImapEpoch, uid: u32, bound: u64, by: u64) -> ImapRaw
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.session.uid_fetch_raw(epoch, uid, 0, bound)?
+    let done = drp_wait(mut l, by)?
+    let result: Option<ImapRaw> = .None
+    for row in done.fetched {
+        if row.uid != .Some(uid) { continue }
+        let .Some(flags) = row.flags else { fail .Protocol }
+        if !imap_has_flag(flags, "\\Draft") || imap_has_flag(flags, "\\Deleted") { fail .InvalidCheckpoint }
+        for body in row.bodies {
+            if body.section != "" { continue }
+            if result is .Some(_) { fail .Protocol }
+            if body.origin is .Some(at) && at != 0 { fail .Protocol }
+            let .Some(data) = body.data else { fail .Protocol }
+            if data.len() >= bound { fail .Limit }
+            if data.len() == 0 || row.size != .Some(data.len()) { fail .Protocol }
+            let .Some(seen) = imap_seen(row) else { fail .Protocol }
+            result = .Some(ImapRaw {
+                bytes: data.clone(), unread: seen.unread, starred: seen.starred,
+                internal_ms: imap_internal_date_ms(row.internal_date), size: row.size,
+            })
+        }
+    }
+    let .Some(raw) = result else { fail .InvalidCheckpoint }
+    raw
+}
+
+/// Investigate only the caller's currently assigned Drafts mailbox, on one connection and
+/// one operation deadline. No mailbox, flag, message or expunge mutation is issued.
+/// Present means the original UID is the sole search candidate with a live Draft flag and
+/// stable mailbox identity. For replacement, the old UID must be absent from complete
+/// membership evidence; positive search
+/// must name exactly one replacement and its full bounded bytes and live Draft flag are read.
+/// The caller checks the exact (single) Message-ID header and composition shape in those bytes.
+/// Any provider refusal or unstable/incomplete observation fails; it is not proof of absence.
+pub fn ImapLink.draft_replacement(mut l: ImapLink, place: ImapPlace, uid: u32, mid: str, max_bytes: u64) -> ImapDraftReplacement
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if place.validity == 0 || uid == 0 || uid == IMAP_STAR || max_bytes == 0 { fail .Protocol }
+    if !imap_query_folder(l.folders, place.mailbox) { fail .Gone }
+    let .Some(bare) = mail_message_id(mid) else { fail .Protocol }
+    let by = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let epoch = ImapEpoch { mailbox: place.mailbox.clone(), validity: place.validity }
+    let box = drp_select(mut l, place, by)?
+    // Normal sends with a live old UID need uniqueness, not an enumerated huge folder.
+    // Any missing UID still requires complete bounded membership proof before adoption.
+    if box.exists > 0 {
+        let flags = drp_flags(mut l, epoch, uid, by)?
+        drp_still(l, box)?
+        if flags is .Some(live) {
+            if !live { return .Competing }
+            l.session.uid_search_query(epoch, [], ImapQuery { message_id: bare.clone() })?
+            let found = drp_wait(mut l, by)?
+            drp_still(l, box)?
+            if !found.saw_search { fail .Protocol }
+            let unique = found.ids.len() == 1 && found.ids[0] == uid
+            let after = drp_select(mut l, place, by)?
+            if !drp_same(box, after) { fail .InvalidCheckpoint }
+            if !unique { return .Competing }
+            // Some servers omit both mutation indicators. A same-count append plus
+            // unrelated EXPUNGE is then invisible to EXAMINE; repeat the exact bounded
+            // identity query rather than authorize a copy that may now have competition.
+            if box.uid_next is .None && box.highest_modseq is .None {
+                l.session.uid_search_query(epoch, [], ImapQuery { message_id: bare.clone() })?
+                let again = drp_wait(mut l, by)?
+                drp_still(l, box)?
+                if !again.saw_search { fail .Protocol }
+                if again.ids.len() != 1 || again.ids[0] != uid { return .Competing }
+            }
+            if !drp_draft_flags(mut l, epoch, uid, by)? { return .Competing }
+            drp_still(l, box)?
+            return .Present
+        }
+    }
+    let members = drp_members(mut l, epoch, box, by)?
+    if members.contains(uid) { fail .InvalidCheckpoint }
+    if members.len() == 0 {
+        drp_verify(mut l, place, epoch, box, members, by)?
+        return .Missing
+    }
+    l.session.uid_search_query(epoch, [], ImapQuery { message_id: bare.clone() })?
+    let found = drp_wait(mut l, by)?
+    drp_still(l, box)?
+    if !found.saw_search {
+        // iCloud may omit an empty SEARCH response. Only complete inverse coverage
+        // of the exact stable UID set proves absence, never the tagged OK alone.
+        l.session.uid_search_not_message_id(epoch, bare)?
+        let inverse = drp_wait(mut l, by)?
+        drp_still(l, box)?
+        if !inverse.saw_search || inverse.ids != members { fail .Protocol }
+        drp_verify(mut l, place, epoch, box, members, by)?
+        return .Missing
+    }
+    for candidate in found.ids {
+        if !members.contains(candidate) { fail .InvalidCheckpoint }
+    }
+    if found.ids.len() != 1 {
+        drp_verify(mut l, place, epoch, box, members, by)?
+        if found.ids.len() == 0 { return .Missing }
+        return .Ambiguous
+    }
+    let replacement = found.ids[0]
+    if !drp_draft_flags(mut l, epoch, replacement, by)? {
+        drp_verify(mut l, place, epoch, box, members, by)?
+        return .Ambiguous
+    }
+    // A single, bounded partial FETCH prevents accepting skipped chunks or uncertain EOF.
+    // Refuse rather than adopt messages >= one read chunk; larger drafts keep the conflict path.
+    let bound = if max_bytes < IMAP_READ_CHUNK { max_bytes + 1 } else { IMAP_READ_CHUNK }
+    let raw = drp_raw(mut l, epoch, replacement, bound, by)?
+    drp_verify(mut l, place, epoch, box, members, by)?
+    if !drp_draft_flags(mut l, epoch, replacement, by)? { return .Ambiguous }
+    drp_still(l, box)?
+    .Replacement { uid: replacement, raw }
+}
+
+/// The account's assigned Drafts folder need not advertise SPECIAL-USE. The caller verifies
+/// that assignment against its account store; this read-only hash probe only checks the
+/// selectable mailbox and exact UID/epoch/flags/snapshot. Existing write-side Drafts guards
+/// remain unchanged, and no caller can use this method to store or remove anything.
+pub fn ImapLink.draft_check_assigned(mut l: ImapLink, copy: ImapDraftCopy) -> DraftState
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if !imap_query_folder(l.folders, copy.place.mailbox) { fail .Gone }
+    let by = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let flow = ImapDraftProbe.new(copy, false)
+    loop {
+        let step = try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+        match step {
+            .Some(state) => break state,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}

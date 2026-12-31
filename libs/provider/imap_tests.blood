@@ -430,12 +430,12 @@ test "imap_format_internal_date and ImapSession.append encode Draft and Sent cle
     let rej2 = try { let _ = f2.step(mut s_pre2)?; false } catch { ProviderError.Protocol => true, _ => ? }
     assert rej2
 
-    // ImapSentSearch rejects tagged OK without untagged SEARCH/ESEARCH in a nonempty mailbox,
-    // while accepting explicit empty '* SEARCH' and '* ESEARCH'.
+    // Non-Message-ID queries still reject a bare completion in a nonempty mailbox;
+    // explicit empty '* SEARCH' and '* ESEARCH' still succeed.
     let q = ImapQuery { message_id: "id@example.com" }
     let ss = ImapSession.new(ImapLimits {}, true)
     ss.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
-    let sr1 = ImapSentSearch.new("Sent", "k", q, 4)
+    let sr1 = ImapSentSearch.new("Sent", "k", ImapQuery { subject: ["Hi"] }, 4)
     assert sr1.step(mut ss)? is .None
     let _ = ss.take_output()
     ss.receive(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\nA1 OK [READ-ONLY] done\r\n")?
@@ -554,4 +554,113 @@ test "imap_format_internal_date and ImapSession.append encode Draft and Sent cle
         _ => ?,
     }
     assert got_hourly
+}
+
+test "ImapSentSearch proves omitted Message-ID results with a complete unchanged inverse (#42)" {
+    let q = ImapQuery { message_id: "id@example.com" }
+    for inverse in [
+        b"* SEARCH 7 11\r\nA3 OK done\r\n".to_vec(),
+        b"* ESEARCH (TAG \"A3\") UID ALL 7,11 COUNT 2\r\nA3 OK done\r\n".to_vec(),
+    ] {
+        let session = ImapSession.new(ImapLimits {}, true)
+        session.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+        let flow = ImapSentSearch.new("Drafts", "k", q, 1)
+        assert flow.step(mut session)? is .None
+        let _ = session.take_output()
+        session.receive(b"* 2 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n* OK [UIDNEXT 12] ok\r\nA1 OK [READ-ONLY] done\r\n")?
+        assert flow.step(mut session)? is .None
+        let positive = std.text.from_utf8_slice(session.take_output().view_of())?
+        assert positive == "A2 UID SEARCH HEADER Message-ID \"id@example.com\"\r\n"
+        session.receive(b"A2 OK done\r\n")?
+        assert flow.step(mut session)? is .None
+        let negative = std.text.from_utf8_slice(session.take_output().view_of())?
+        assert negative == "A3 UID SEARCH NOT HEADER Message-ID \"id@example.com\"\r\n"
+        session.receive(inverse.view_of())?
+        let .Some(found) = flow.step(mut session)? else { assert false; return }
+        assert found.heads.len() == 0 && !found.truncated
+        assert session.take_output().len() == 0
+    }
+}
+
+test "ImapSentSearch refuses incomplete or changed inverse Message-ID evidence (#42)" {
+    let q = ImapQuery { message_id: "id@example.com" }
+    for inverse in [
+        b"A3 OK done\r\n".to_vec(),
+        b"* SEARCH 7\r\nA3 OK done\r\n".to_vec(),
+        b"* SEARCH 7 7\r\nA3 OK done\r\n".to_vec(),
+        b"* SEARCH 7 11 12\r\nA3 OK done\r\n".to_vec(),
+        b"* ESEARCH (TAG \"A2\") UID ALL 7,11\r\nA3 OK done\r\n".to_vec(),
+        b"* SEARCH not-a-uid\r\nA3 OK done\r\n".to_vec(),
+        b"* 3 EXISTS\r\n* SEARCH 7 11\r\nA3 OK done\r\n".to_vec(),
+        b"* 3 EXISTS\r\n* 2 EXISTS\r\n* SEARCH 7 11\r\nA3 OK done\r\n".to_vec(),
+        b"* 1 EXPUNGE\r\n* 2 EXISTS\r\n* SEARCH 7 11\r\nA3 OK done\r\n".to_vec(),
+        b"* OK [UIDVALIDITY 10] changed\r\n* SEARCH 7 11\r\nA3 OK done\r\n".to_vec(),
+        b"* OK [UIDNEXT 13] changed\r\n* SEARCH 7 11\r\nA3 OK done\r\n".to_vec(),
+        b"* SEARCH 7 11\r\nA3 NO unavailable\r\n".to_vec(),
+        b"* SEARCH 7 11\r\nA3 BAD syntax\r\n".to_vec(),
+    ] {
+        let session = ImapSession.new(ImapLimits {}, true)
+        session.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+        let flow = ImapSentSearch.new("Sent", "k", q, 1)
+        assert flow.step(mut session)? is .None
+        let _ = session.take_output()
+        session.receive(b"* 2 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n* OK [UIDNEXT 12] ok\r\nA1 OK [READ-ONLY] done\r\n")?
+        assert flow.step(mut session)? is .None
+        let _ = session.take_output()
+        session.receive(b"A2 OK done\r\n")?
+        assert flow.step(mut session)? is .None
+        let _ = session.take_output()
+        session.receive(inverse.view_of())?
+        let rejected = try { let _ = flow.step(mut session)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "ImapSentSearch rejects mailbox changes during omitted original result (#42)" {
+    for positive in [
+        b"* 3 EXISTS\r\nA2 OK done\r\n".to_vec(),
+        b"* 3 EXISTS\r\n* 2 EXISTS\r\nA2 OK done\r\n".to_vec(),
+        b"* 1 EXPUNGE\r\n* 2 EXISTS\r\nA2 OK done\r\n".to_vec(),
+        b"* OK [UIDVALIDITY 10] changed\r\nA2 OK done\r\n".to_vec(),
+        b"* OK [UIDNEXT 13] changed\r\nA2 OK done\r\n".to_vec(),
+    ] {
+        let session = ImapSession.new(ImapLimits {}, true)
+        session.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+        let flow = ImapSentSearch.new("Drafts", "k", ImapQuery { message_id: "id@example.com" }, 4)
+        assert flow.step(mut session)? is .None
+        let _ = session.take_output()
+        session.receive(b"* 2 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n* OK [UIDNEXT 12] ok\r\nA1 OK [READ-ONLY] done\r\n")?
+        assert flow.step(mut session)? is .None
+        let _ = session.take_output()
+        session.receive(positive.view_of())?
+        let rejected = try { let _ = flow.step(mut session)?; false } catch { ProviderError.Provider(_) => true, _ => ? }
+        assert rejected && session.take_output().len() == 0
+    }
+}
+
+
+test "ImapSession reports mailbox changes during draft proof FETCH commands (#42)" {
+    let epoch = ImapEpoch { mailbox: "Drafts", validity: 9 }
+    for raw in [false, true] {
+        for response in [
+            b"* 3 EXISTS\r\n* 2 EXISTS\r\nA2 OK done\r\n".to_vec(),
+            b"* OK [UIDVALIDITY 10] changed\r\nA2 OK done\r\n".to_vec(),
+            b"* OK [UIDNEXT 13] changed\r\nA2 OK done\r\n".to_vec(),
+            b"A2 OK [UIDNOTSTICKY] done\r\n".to_vec(),
+        ] {
+            let session = ImapSession.new(ImapLimits {}, true)
+            session.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+            session.select("Drafts", true)?
+            let _ = session.take_output()
+            session.receive(b"* 2 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n* OK [UIDNEXT 12] ok\r\nA1 OK [READ-ONLY] done\r\n")?
+            let _ = session.poll()
+            if raw { session.uid_fetch_raw(epoch, 7, 0, 4096)? }
+            else { session.uid_fetch_flags(epoch, [ImapRange { lo: 7, hi: 7 }], 0)? }
+            let _ = session.take_output()
+            session.receive(response.view_of())?
+            let .Some(done) = session.poll() else { assert false; return }
+            done.check()?
+            assert done.search_mailbox_changed
+        }
+    }
 }

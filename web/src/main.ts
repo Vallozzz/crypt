@@ -1,3 +1,4 @@
+import { adoptComposeRevision, cleanCompose, composeRemoteStatus, composeRevision } from "./compose-refresh"
 import "./styles/tokens.css"
 import "./styles/app.css"
 import "./styles/overlays.css"
@@ -113,6 +114,15 @@ let toastSeq = 0
 let autosaveTimer: number | null = null
 let refreshTimer: number | null = null
 let readerSeq = 0
+let composeMarked: Node | null = null
+// A composition may have visible words that are not committed through onInput yet.
+root.addEventListener("compositionstart", (event) => {
+  if (state.compose && event.target instanceof Node) composeMarked = event.target
+})
+root.addEventListener("compositionend", () => { composeMarked = null })
+function composeHasMarkedText(): boolean {
+  return composeMarked !== null && root.contains(composeMarked)
+}
 
 function wireScope(scope: string): unknown {
   if (scope === "@inboxes") return "Inboxes"
@@ -617,12 +627,23 @@ async function loadSearch(
   }
 }
 
+async function refreshOpenCompose(): Promise<void> {
+  const c = state.compose
+  if (!c || !cleanCompose(c, composeHasMarkedText())) return
+  const revision = composeRevision(c)
+  const ans = await cmd<{ Draft: DraftData }>({ GetDraft: revision.id })
+  // Closing a draft and reopening even the same id creates a different editor.
+  if (state.compose !== c || !ans?.Draft) return
+  if (adoptComposeRevision(c, revision, ans.Draft, composeHasMarkedText())) render(true)
+}
+
 function scheduleRefresh(): void {
   if (refreshTimer !== null) return
   refreshTimer = window.setTimeout(async () => {
     refreshTimer = null
     if (state.screen === "login" || state.screen === "loading") return
     try {
+      await refreshOpenCompose().catch(() => {})
       await loadDirectory()
       if (state.searchQuery !== null) {
         await loadSearch(state.searchQuery, false, { quiet: true, preserveScroll: true })
@@ -947,7 +968,7 @@ function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void
     saving: false,
     savePromise: null,
     sending: false,
-    status: "Saved",
+    status: composeRemoteStatus(draft),
     error: "",
     returnTo,
   }
@@ -960,7 +981,7 @@ function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void
 function buildSavePayload(c: ComposeState): Record<string, unknown> {
   const d = c.draft
   const fields = {
-    request_read_receipt: false,
+    request_read_receipt: d.fields.request_read_receipt ?? false,
     to: parseRecipientInput(c.toText),
     cc: parseRecipientInput(c.ccText),
     bcc: parseRecipientInput(c.bccText),
@@ -1555,15 +1576,23 @@ const actions: Actions = {
         const ans = await cmd<{ Draft: DraftData } | { SavedCopy: { source: string; draft: DraftData } }>({
           SaveDraft: buildSavePayload(c),
         })
+        const copied = "SavedCopy" in ans
         const saved = "Draft" in ans ? ans.Draft : ans.SavedCopy?.draft
         if (saved && state.compose === c) {
           c.draft = saved
           if (c.dirtyVersion === version) {
             c.dirty = false
-            c.status = "Saved"
+            c.status = composeRemoteStatus(saved)
           } else {
             scheduleAutosave()
           }
+        }
+        // A stale local edit may be preserved as a new draft rather than replacing
+        // the remote version. It is not consent to send that different draft.
+        if (copied && state.compose === c) {
+          c.error = "Draft changed elsewhere. Your edits were saved as a copy. Review before sending."
+          showToast(c.error, "warn", 8000)
+          return false
         }
         if (!quiet && state.compose === c) showToast("Draft saved")
         return true
@@ -1607,6 +1636,9 @@ const actions: Actions = {
       }
     }
     if (state.compose !== c) return
+    // The store checks this revision and the provider delivery worker checks the linked
+    // remote copy. Let it establish Sent-elsewhere evidence rather than treating a status
+    // displayed by the editor as authority to permit or refuse delivery.
     c.sending = true
     c.error = ""
     render()

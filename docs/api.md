@@ -429,6 +429,10 @@ The operation's real outcome arrives as a `notice` and later as mail receipts; `
 
 `fields` replaces all of them. A save with an old `revision` is `Stale`. Files are added separately with `AttachBytes` (base64 in the command), `AttachPart` (a message's own file) and taken off with `RemoveAttachment`.
 
+A tracked IMAP draft can also acquire a new revision without a `SaveDraft`. When the server replaces its UID, Crypt checks the same account's Drafts mailbox and UIDVALIDITY for a unique live draft with the original Message-ID. A verified plain-text edit can update the recipients, subject, read-receipt choice and body if the local revision is still the saved one, the preceding copy is known and the sender and reply identity are unchanged. Attachments, quoted text stored separately, unsupported MIME, malformed addresses and competing edits are not merged automatically. A missing or ambiguous match leaves a conflict for review, not a definite deletion; an incomplete or unstable lookup does not settle the draft. These are bounded checks of tracked drafts; they do not enable a full background Drafts-folder download.
+
+Clients should re-read `GetDraft` after a change notice and take a newer revision only together with its fields. A status-only conflict can leave the revision unchanged. An editor with unsaved words must retain its older revision rather than overwrite those words or claim the newer revision. A stale save using the optional `preserve` fields can answer with `SavedCopy` instead; it is a separate draft, not permission to send it automatically.
+
 ### 8. Send it
 
     {"command":{"SendDraft":{"id":"9fd59d86-5c8a-4cc6-8d0a-27dd5f834dd5","revision":2}}}
@@ -448,6 +452,8 @@ The operation's real outcome arrives as a `notice` and later as mail receipts; `
     }}}
 
 The message is held about ten seconds, then sent by itself. `state` goes `held` → `accepted` (or `rejected` or `canceled`); `Outgoing(6)` reads it again, and `outgoing` frames announce changes. `UndoSend(6)` during the hold turns it back into a draft; `SendLater` schedules it; `CancelSend` stops a large upload.
+
+For a send linked to an IMAP draft, the delivery worker checks the authoritative remote copy before SMTP. If that copy is missing or changed, a matching Sent message may establish that it was already sent; an empty or inconclusive lookup does not authorize delivery of the old text. IMAP and SMTP are separate operations, so this check cannot make a subsequent remote edit and submission atomic.
 
 #### Optional inline signature image
 

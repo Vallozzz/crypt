@@ -661,6 +661,8 @@ pub enum ReqKind {
     UndoLabel { op: i64, name: str }
     BeginDraft { account: str, mode: Mode, parent: str }
     GetDraft { id: str }
+    /// A clean, already-open editor reads a newer stored revision without locking its fields.
+    RefreshDraft { id: str, account: str, revision: i64, edited_ms: u64 }
     KeepDraft { id: str, revision: i64, other: str }
     UploadDraft { account: str, id: str, revision: i64 }
     SaveDraft

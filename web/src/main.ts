@@ -638,6 +638,19 @@ async function loadSearch(
   }
 }
 
+async function refreshActiveList(): Promise<void> {
+  if (state.searchQuery !== null) {
+    // Keep the underlying folder refresh pending until search is closed.
+    viewNeedsQuietReload = true
+    await loadSearch(state.searchQuery, false, {
+      quiet: !state.loadingList && !state.loadingMore && !state.listError,
+      preserveScroll: true,
+    })
+  } else {
+    await loadView({ quiet: true, preserveScroll: true })
+  }
+}
+
 function scheduleRefresh(): void {
   if (refreshTimer !== null) return
   refreshTimer = window.setTimeout(async () => {
@@ -645,11 +658,7 @@ function scheduleRefresh(): void {
     if (state.screen === "login" || state.screen === "loading") return
     try {
       await loadDirectory()
-      if (state.searchQuery !== null) {
-        await loadSearch(state.searchQuery, false, { quiet: true, preserveScroll: true })
-      } else {
-        await loadView({ quiet: true, preserveScroll: true })
-      }
+      await refreshActiveList()
       if (state.screen === "reader" && state.reader) {
         await refreshReader(state.reader.key)
       }
@@ -1288,7 +1297,7 @@ const actions: Actions = {
     try {
       const res = await cmd<unknown>({ CheckNow: { account: account ?? null, report_queued: true } })
       await loadDirectory()
-      await loadView({ quiet: true, preserveScroll: true })
+      await refreshActiveList()
       showToast(res === "Queued" ? "Check queued" : "Mail checked")
     } catch (err) {
       await loadDirectory().catch(() => {})

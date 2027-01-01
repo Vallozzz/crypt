@@ -18,6 +18,7 @@ import {
 import { clear, el } from "./dom"
 import { formatFault, isAccountGoogle, isStaleFault } from "./format"
 import { parseRecipientInput } from "./sanitize"
+import { folderNeedsReloadOnSearchExit, leaveSearch } from "./search-state"
 import { getSkin, isUiKind } from "./skins"
 import { unreadSummary } from "./skins/shared"
 import { DEFAULT_PREFS, applyPrefs, loadPrefs, savePrefs } from "./theme"
@@ -113,6 +114,7 @@ let toastSeq = 0
 let autosaveTimer: number | null = null
 let refreshTimer: number | null = null
 let readerSeq = 0
+let restoreFolderAfterSearch = false
 
 function wireScope(scope: string): unknown {
   if (scope === "@inboxes") return "Inboxes"
@@ -1236,6 +1238,7 @@ const actions: Actions = {
       actions.exitSearch()
       return
     }
+    if (state.searchQuery === null) restoreFolderAfterSearch = folderNeedsReloadOnSearchExit(state)
     state.screen = "list"
     state.reader = null
     state.searchQuery = q
@@ -1244,13 +1247,13 @@ const actions: Actions = {
   },
 
   exitSearch() {
-    if (state.searchQuery === null) return
-    state.searchQuery = null
-    state.searchHits = []
-    state.searchNext = null
-    state.searchTotal = 0
-    state.cursorKey = null
-    render()
+    if (!leaveSearch(state)) return
+    // Keep an already-loaded folder (including its pagination); only restart a
+    // folder load that the search interrupted or that had not succeeded.
+    const reload = restoreFolderAfterSearch
+    restoreFolderAfterSearch = false
+    if (reload) void loadView()
+    else render()
   },
 
   async checkNow(account?: string) {

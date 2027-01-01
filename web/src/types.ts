@@ -391,6 +391,7 @@ export interface ToastState {
 
 export interface ComposeState {
   draft: DraftData
+  discardEmptyOnClose: boolean
   toText: string
   ccText: string
   bccText: string

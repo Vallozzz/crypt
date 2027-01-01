@@ -1034,10 +1034,11 @@ function isLoggedIn(): boolean {
   return state.screen !== "login"
 }
 
-function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void {
+function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader", discardEmptyOnClose = false): void {
   pendingDraftOpenKey = null
   state.compose = {
     draft,
+    discardEmptyOnClose,
     toText: (draft.fields.to || []).join(", "),
     ccText: (draft.fields.cc || []).join(", "),
     bccText: (draft.fields.bcc || []).join(", "),
@@ -1129,12 +1130,17 @@ async function closeComposeFlow(): Promise<boolean> {
     window.clearTimeout(autosaveTimer)
     autosaveTimer = null
   }
+  // Only discard a pristine new message, never a draft opened for editing.
+  // Discarding a continued provider draft also schedules its server copy for removal.
   const empty =
+    c.discardEmptyOnClose &&
     !c.toText.trim() &&
     !c.ccText.trim() &&
     !c.bccText.trim() &&
     !c.subject.trim() &&
     !c.body.trim() &&
+    !c.draft.quote?.trim() &&
+    !c.draft.attachments?.length &&
     !c.dirty &&
     c.draft.revision === 1
   let saved = false
@@ -1318,7 +1324,7 @@ const actions: Actions = {
       cancelDraftOpen()
       return
     }
-    const intentKey = `get:${row.account}:${row.id}`
+    const intentKey = `${row.local ? "get" : "continue"}:${row.account}:${row.id}`
     if (pendingDraftOpenKey === intentKey) return
     const seq = ++draftOpenSeq
     pendingDraftOpenKey = intentKey
@@ -1328,8 +1334,15 @@ const actions: Actions = {
         if (!(await closeComposeFlow())) return
         if (!isDraftOpenCurrent(seq)) return
       }
-      const ans = await cmd<{ Draft: DraftData }>({ GetDraft: row.id })
-      if (!isDraftOpenCurrent(seq)) return
+      // Provider-owned rows name a message entry, not a local draft ID.
+      const ans = await cmd<{ Draft: DraftData }>(row.local
+        ? { GetDraft: row.id }
+        : { ContinueDraft: { account: row.account, entry: row.id } })
+      if (!isDraftOpenCurrent(seq)) {
+        // A superseded continuation may already have created a local draft.
+        if (!row.local && ans?.Draft && isLoggedIn()) void loadDraftRows()
+        return
+      }
       if (ans?.Draft) openDraftInCompose(ans.Draft, "list")
     } catch (err) {
       if (seq === draftOpenSeq && !(err instanceof AuthError)) {
@@ -1676,7 +1689,7 @@ const actions: Actions = {
         if (ans?.Draft && isLoggedIn()) void loadDraftRows()
         return
       }
-      if (ans?.Draft) openDraftInCompose(ans.Draft, returnTo)
+      if (ans?.Draft) openDraftInCompose(ans.Draft, returnTo, mode === "New")
     } catch (err) {
       if (seq === draftOpenSeq && !(err instanceof AuthError)) {
         handleError(err, "Couldn't start draft.")

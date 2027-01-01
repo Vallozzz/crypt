@@ -1249,11 +1249,14 @@ const actions: Actions = {
     }
   },
 
-  runSearch(query: string) {
+  async runSearch(query: string) {
     const q = query.trim()
     if (!q) {
       actions.exitSearch()
       return
+    }
+    if (state.screen === "compose" && state.compose) {
+      if (!(await closeComposeFlow())) return
     }
     state.screen = "list"
     state.reader = null

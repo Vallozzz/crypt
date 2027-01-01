@@ -1,0 +1,99 @@
+name: Crypt web validation (macOS)
+on:
+  push:
+    branches: ['ci/web-reader-tail']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-macos-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-reader-tail
+  SOURCE_SHA: 'fd9a57532f3a72c2c0907df6bbb6cf07d0198975'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-reader-tail' && github.event_name == 'push'
+    runs-on: macos-26
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run twelve long conversation DOM regression scenarios
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          test_dir="$(mktemp -d "$RUNNER_TEMP/reader-tail.XXXXXX")"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@20.0.10
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url';
+          import path from 'node:path';
+          const { Window } = await import(process.env.HAPPY_DOM_MODULE ? pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href : 'happy-dom');
+          import assert from 'node:assert/strict';
+          import { readFileSync,readdirSync } from 'node:fs';
+          const dirPath=pathToFileURL(path.resolve(process.env.CRYPT_WEB_DIST || 'web/dist', 'assets') + path.sep);
+          const js=readFileSync(new URL(readdirSync(dirPath).find(n=>/^app-.*\.js$/.test(n)),dirPath),'utf8');
+          const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
+          const tick=()=>new Promise(r=>setTimeout(r,0));
+          const until=async (fn,msg)=>{for(let i=0;i<800;i++){if(fn())return;await tick()}throw Error(msg)};
+          const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'};
+          const count={total:0,unread:0};
+          const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count};
+          const view={first_ordinal:0,first_conversation:0,revision:1,epoch:1,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:'Inbox',rows_total:0,count,rows:[],next:null,tabs:[],active_tab:null};
+          const conv={account:'a',id:'thread'};
+          const row={key:conv,facts:{account:'a',id:'thread',subject:'Long conversation',date:0,category:'',team:false,unread:false,starred:false,attachment:false,invite:false,messages:251,sender:'Demo',preview:'',sender_address:'a@example.invalid',unread_count:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null};
+          const msg=(i,html=false)=>({text_cut:null,from_raw:'Demo',text:'Here',from_me:false,content:'Loaded',impostor:null,header:{id:'m'+i,date:1700000000000+i,from:{name:'Demo',address:'a@example.invalid'},to:[],cc:[],preview:'Preview '+i,quoted:null,attachments:[],parts:[],mailboxes:[],mime:html?'text/html':'text/plain',fetchable:true,text:'Body '+i,clipped:false,unread:false,starred:false,images_allowed:false,images_guarded:false,automated:null,problem:null,arrived_at:null}});
+          let failures=0;
+          for(const scenario of ['short-conversation','long-latest','load-all-older','reader-reply','list-reply','latest-html','refresh-loaded-history','refresh-removes-old','earlier-error-retry','earlier-stale-retry','notice-during-earlier','refresh-all-history']){
+           const window=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}});
+           const calls=[];let all=Array.from({length:scenario==='short-conversation'?3:251},(_,i)=>msg(i+1,scenario==='latest-html'&&i===250));let caught=[];let earlierFail=scenario==='earlier-error-retry';const earlierGate=defer();let earlierCalls=0;let parent=null;let revision=1;window.addEventListener('error',e=>caught.push(String(e.error||e.message)));
+           let socket;window.WebSocket=class extends window.EventTarget {constructor(){super();socket=this;}close(){}};
+           const page=(messages,next,earlier)=>({earlier,failure:null,failed:0,ready:all.length,key:conv,title:'Long conversation',revision,total:all.length,messages,next});
+           const firstPage=after=>{const start=after?all.findIndex(m=>m.header.id===after)+1:0;const messages=all.slice(start,start+200);return page(messages,start+200<all.length?messages.at(-1).header.id:null,null);};
+           const latest=()=>{const messages=all.slice(-50);return page(messages,null,all.length>50?messages[0].header.id:null);};
+           const earlier=before=>{const i=all.findIndex(m=>m.header.id===before);assert(i>=0,'earlier cursor missing');const start=Math.max(0,i-200), messages=all.slice(start,i);return page(messages,null,start>0?messages[0].header.id:null);};
+           window.fetch=async (path,options)=>{if(path==='/api/info')return new Response(JSON.stringify({version:'0.3.10',protocol:1,local:true}));assert.equal(path,'/api/command');const {command}=JSON.parse(options.body);const key=typeof command==='string'?command:Object.keys(command)[0];calls.push(key);let answer;switch(key){case 'Directory':answer={Directory:directory};break;case 'View':answer={View:{...view,revision,rows_total:1,count:{total:1,unread:0},rows:[{Thread:row}]}};break;case 'DraftRows':answer={DraftRows:[]};break;case 'ReaderWithBodies':{const p=firstPage(command.ReaderWithBodies.after);answer={ReaderWithBodies:{page:p,bodies:[]}};break;}case 'ReaderTail':answer={Reader:latest()};break;case 'ReaderEarlier':if(scenario==='earlier-stale-retry'&&!all.some(m=>m.header.id===command.ReaderEarlier.before))return new Response(JSON.stringify({fault:'Stale'}));if(earlierFail){earlierFail=false;return new Response(JSON.stringify({fault:'Test earlier failure'}));}answer={Reader:earlier(command.ReaderEarlier.before)};earlierCalls++;if(scenario==='notice-during-earlier'&&earlierCalls===1)await earlierGate.promise;break;case 'RichBody':answer={RichBody:{html:'<p>Latest formatted message</p>',inline_images:[],legacy_metadata:false}};break;case 'BeginDraft':parent=command.BeginDraft.parent;answer={Draft:{server:'Local',other_version:null,quote:'',from:'a@example.invalid',id:'d',account:'a',revision:1,mode:'Reply',fields:{to:['a@example.invalid'],cc:[],bcc:[],subject:'Re: Long conversation',body:''},thread:'thread',parent_id:parent,refs:[],attachments:[]}};break;default:throw new Error('Unexpected command '+key);}return new Response(JSON.stringify({answer}));};
+           const d=window.document;d.body.innerHTML='<div id="app"></div>';const q=s=>d.querySelector(s);const lastBody=()=>q('.reader-col .msg-open:last-of-type .msg-body')?.textContent;const readerText=()=>q('.reader-col')?.textContent||'';const countMessages=()=>d.querySelectorAll('.msg-collapsed,.msg-open').length;const showEarlier=()=>q('.reader-earlier button');
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new window.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}));
+           try{window.eval(js);await until(()=>q('.mail-row'),'mail row missing');if(scenario==='list-reply'){key(window,'j');key(window,'r');await until(()=>parent,'reply parent missing');assert.equal(parent,'m251');}else{q('.mail-row').click();await until(()=>q('.reader-col'),'reader missing');if(scenario==='short-conversation'){assert.equal(countMessages(),3);assert(!showEarlier());assert(readerText().includes('Body 3'));assert(!calls.includes('ReaderTail'));}
+           else {assert(readerText().includes('Body 251')||(scenario==='latest-html'&&readerText().includes('Latest formatted message')),'newest message not shown');assert.equal(countMessages(),50);assert(showEarlier(),'earlier control missing');if(scenario==='reader-reply'){const btn=Array.from(d.querySelectorAll('.reader-actions button')).find(x=>x.textContent==='Reply');btn.click();await until(()=>parent,'reply parent missing');assert.equal(parent,'m251');}else if(scenario==='latest-html'){await until(()=>readerText().includes('Latest formatted message'),'latest HTML missing');}else if(scenario==='load-all-older'||scenario==='earlier-error-retry'||scenario==='earlier-stale-retry'||scenario==='notice-during-earlier'||scenario.startsWith('refresh-')){if(scenario==='earlier-stale-retry'){all=all.filter(m=>m.header.id!=='m202');revision++;}showEarlier().click();if(scenario==='notice-during-earlier'){await until(()=>earlierCalls===1,'earlier request not started');all.push(msg(252));revision++;socket.dispatchEvent(new window.MessageEvent('message',{data:JSON.stringify({type:'notice'})}));await until(()=>calls.filter(x=>x==='Directory').length===2,'notice not processed');await tick();assert.equal(calls.filter(x=>x==='ReaderTail').length,1,'unexpected concurrent tail read');earlierGate.resolve();await until(()=>readerText().includes('Body 252'),'deferred refresh missing');assert(Array.from(d.querySelectorAll('.msg-collapsed-preview')).some(x=>x.textContent==='Preview 2'),'earlier page lost');}if(scenario==='earlier-stale-retry'){await until(()=>calls.filter(x=>x==='ReaderTail').length===2,'stale cursor did not refresh');await until(()=>showEarlier()&&!showEarlier().disabled,'earlier stale error stuck');await tick();showEarlier().click();}if(scenario==='earlier-error-retry'){await until(()=>showEarlier()&&!showEarlier().disabled,'earlier error stuck');assert.equal(countMessages(),50);showEarlier().click();}if(scenario==='earlier-stale-retry'){await until(()=>countMessages()>=249,'earlier retry did not land');if(showEarlier()){showEarlier().click();await until(()=>countMessages()===250,'remaining older page missing');}assert(!showEarlier(),'all remaining messages should be shown');}else {if(scenario!=='notice-during-earlier')await until(()=>countMessages()===250,'first earlier page missing');assert(showEarlier(),'second earlier control missing');}if(scenario==='load-all-older'){showEarlier().click();await until(()=>countMessages()===251,'last earlier page missing');assert(!showEarlier(),'unexpected earlier control');assert(readerText().includes('Preview 1'));}
+           else if(scenario.startsWith('refresh-')){if(scenario==='refresh-all-history'){showEarlier().click();await until(()=>countMessages()===251,'full history missing');}if(scenario==='refresh-removes-old')all=all.filter(m=>m.header.id!=='m2');all.push(msg(252));revision++;assert(socket);socket.dispatchEvent(new window.MessageEvent('message',{data:JSON.stringify({type:'notice'})}));await until(()=>readerText().includes('Body 252'),'refreshed newest message not shown');assert(countMessages()>=250,'earlier history dropped on refresh');if(scenario==='refresh-removes-old')assert(!Array.from(d.querySelectorAll('.msg-collapsed-preview')).some(x=>x.textContent==='Preview 2'),'removed older message retained');else {assert(Array.from(d.querySelectorAll('.msg-collapsed-preview')).some(x=>x.textContent==='Preview 2'),'oldest loaded history lost');if(scenario==='refresh-all-history'){assert.equal(countMessages(),252);assert(!showEarlier());}}}}}}
+           assert.deepEqual(caught,[]);console.log('PASS',scenario,calls.join(' -> '));
+           }catch(e){failures++;console.log('FAIL',scenario,e.message,calls.join(' -> '),'errors:',caught);}finally{earlierGate.resolve();await tick();await window.happyDOM.abort();await window.happyDOM.close();}
+          }
+          process.exitCode=failures?1:0;
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$PWD/dist"
+          node "$test_dir/repro.mjs"

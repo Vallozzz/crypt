@@ -114,6 +114,20 @@ let autosaveTimer: number | null = null
 let refreshTimer: number | null = null
 let readerSeq = 0
 
+// A draft request can outlive the navigation or another compose action that
+// superseded it. Only the current request may open the editor.
+let draftOpenRequest: { key: string } | null = null
+
+function beginDraftOpen(key: string): { key: string } | null {
+  if (draftOpenRequest?.key === key) return null
+  draftOpenRequest = { key }
+  return draftOpenRequest
+}
+
+function cancelDraftOpen(): void {
+  draftOpenRequest = null
+}
+
 function wireScope(scope: string): unknown {
   if (scope === "@inboxes") return "Inboxes"
   if (scope === "@starred") return "Starred"
@@ -423,6 +437,7 @@ function handleError(err: unknown, fallback?: string): void {
 }
 
 function enterLogin(error = ""): void {
+  cancelDraftOpen()
   if (socket) {
     socket.close()
     socket = null
@@ -1038,7 +1053,8 @@ async function resolveTargetForReply(
   }
 }
 
-async function closeComposeFlow(): Promise<boolean> {
+async function closeComposeFlow(stillCurrent = () => true): Promise<boolean> {
+  if (!stillCurrent()) return false
   const c = state.compose
   if (!c) return true
   if (c.sending) return false
@@ -1056,15 +1072,18 @@ async function closeComposeFlow(): Promise<boolean> {
     c.draft.revision === 1
   let saved = false
   if (empty) {
+    if (!stillCurrent()) return false
     void cmd({ DiscardDraft: { id: c.draft.id, revision: c.draft.revision } }).catch(() => {})
   } else if (c.dirty || c.saving) {
     let ok = await actions.saveCompose(false)
+    if (!stillCurrent()) return false
     if (!ok) {
       if (state.compose === c) render()
       return false
     }
     while (c.dirty && state.compose === c) {
       ok = await actions.saveCompose(false)
+      if (!stillCurrent()) return false
       if (!ok) {
         if (state.compose === c) render()
         return false
@@ -1073,7 +1092,7 @@ async function closeComposeFlow(): Promise<boolean> {
     if (state.compose !== c) return false
     saved = true
   }
-  if (state.compose !== c || c.sending) return false
+  if (!stillCurrent() || state.compose !== c || c.sending) return false
   const ret = c.returnTo
   state.compose = null
   state.screen = ret === "reader" && state.reader ? "reader" : "list"
@@ -1098,6 +1117,7 @@ const actions: Actions = {
   },
 
   async logout() {
+    cancelDraftOpen()
     if (socket) {
       socket.close()
       socket = null
@@ -1107,9 +1127,11 @@ const actions: Actions = {
   },
 
   async openScope(scope: string, tab: string | null = null) {
+    cancelDraftOpen()
     if (state.screen === "compose" && state.compose) {
       if (!(await closeComposeFlow())) return
     }
+    cancelDraftOpen()
     state.screen = "list"
     state.scope = scope
     state.tab = scope === "@inboxes" ? tab : null
@@ -1123,6 +1145,7 @@ const actions: Actions = {
   },
 
   async selectTab(tabId: string) {
+    cancelDraftOpen()
     const wasInboxes = state.scope === "@inboxes"
     if (!wasInboxes) state.scope = "@inboxes"
     if (wasInboxes && state.tab === tabId && state.searchQuery === null) {
@@ -1130,6 +1153,7 @@ const actions: Actions = {
       if (state.screen === "compose" && state.compose) {
         if (!(await closeComposeFlow())) return
       }
+      cancelDraftOpen()
       state.screen = "list"
       state.reader = null
       render(true)
@@ -1138,6 +1162,7 @@ const actions: Actions = {
     if (state.screen === "compose" && state.compose) {
       if (!(await closeComposeFlow())) return
     }
+    cancelDraftOpen()
     state.screen = "list"
     state.reader = null
     state.tab = tabId
@@ -1220,23 +1245,32 @@ const actions: Actions = {
   },
 
   async openThread(thread: ThreadRow) {
+    cancelDraftOpen()
     if (state.screen === "compose" && state.compose) {
       if (!(await closeComposeFlow())) return
     }
+    cancelDraftOpen()
     state.cursorKey = threadCursorId(thread.key)
     void openConversation(thread.key)
   },
 
   async openDraftRow(row: DraftRowData) {
-    if (state.screen === "compose" && state.compose) {
-      if (state.compose.draft.id === row.id) return
-      if (!(await closeComposeFlow())) return
+    if (state.compose?.draft.id === row.id) {
+      cancelDraftOpen()
+      return
     }
+    const request = beginDraftOpen(JSON.stringify(["get", row.id]))
+    if (!request) return
     try {
+      // A superseded opener must not close the editor after a shared save.
+      if (state.compose && !(await closeComposeFlow(() => draftOpenRequest === request))) return
+      if (draftOpenRequest !== request) return
       const ans = await cmd<{ Draft: DraftData }>({ GetDraft: row.id })
-      if (ans?.Draft) openDraftInCompose(ans.Draft, "list")
+      if (draftOpenRequest === request && ans?.Draft) openDraftInCompose(ans.Draft, "list")
     } catch (err) {
-      handleError(err, "Couldn't open draft.")
+      if (draftOpenRequest === request) handleError(err, "Couldn't open draft.")
+    } finally {
+      if (draftOpenRequest === request) cancelDraftOpen()
     }
   },
 
@@ -1255,9 +1289,11 @@ const actions: Actions = {
       actions.exitSearch()
       return
     }
+    cancelDraftOpen()
     if (state.compose) {
       if (!(await closeComposeFlow())) return
     }
+    cancelDraftOpen()
     state.screen = "list"
     state.reader = null
     state.searchQuery = q
@@ -1267,6 +1303,7 @@ const actions: Actions = {
 
   exitSearch() {
     if (state.searchQuery === null) return
+    cancelDraftOpen()
     state.epoch += 1
     resetSearchState()
     state.cursorKey = null
@@ -1306,6 +1343,7 @@ const actions: Actions = {
   archiveKey(key: ConvKey, leaveReader = false) {
     removeThreadLocally(key)
     if (leaveReader && state.screen === "reader") {
+      cancelDraftOpen()
       state.screen = "list"
       state.reader = null
     }
@@ -1316,6 +1354,7 @@ const actions: Actions = {
   spamKey(key: ConvKey, on: boolean, leaveReader = false) {
     removeThreadLocally(key)
     if (leaveReader && state.screen === "reader") {
+      cancelDraftOpen()
       state.screen = "list"
       state.reader = null
     }
@@ -1326,6 +1365,7 @@ const actions: Actions = {
   trashKey(key: ConvKey, leaveReader = false) {
     removeThreadLocally(key)
     if (leaveReader && state.screen === "reader") {
+      cancelDraftOpen()
       state.screen = "list"
       state.reader = null
     }
@@ -1344,6 +1384,7 @@ const actions: Actions = {
     const markRead = currentlyUnread
     patchThreadLocally(key, { unread: !markRead })
     if (!markRead && state.screen === "reader") {
+      cancelDraftOpen()
       state.screen = "list"
       state.reader = null
     }
@@ -1373,6 +1414,7 @@ const actions: Actions = {
   },
 
   backFromReader() {
+    cancelDraftOpen()
     state.screen = "list"
     state.reader = null
     render(true)
@@ -1528,13 +1570,16 @@ const actions: Actions = {
   },
 
   async startDraft(mode: DraftMode, account?: string, parentMsgId?: string) {
-    const target = await resolveTargetForReply(mode, account, parentMsgId)
-    if (!target) return
-    if (state.compose) {
-      if (!(await closeComposeFlow())) return
-    }
-    const returnTo: "list" | "reader" = state.screen === "reader" ? "reader" : "list"
+    const source = mode === "New" || parentMsgId ? null : state.screen === "reader" ? state.reader?.key : state.cursorKey
+    const request = beginDraftOpen(JSON.stringify(["begin", mode, account, parentMsgId, source]))
+    if (!request) return
     try {
+      const target = await resolveTargetForReply(mode, account, parentMsgId)
+      if (!target || draftOpenRequest !== request) return
+      // A superseded opener must not close the editor after a shared save.
+      if (state.compose && !(await closeComposeFlow(() => draftOpenRequest === request))) return
+      if (draftOpenRequest !== request) return
+      const returnTo: "list" | "reader" = state.screen === "reader" ? "reader" : "list"
       const ans = await cmd<{ Draft: DraftData }>({
         BeginDraft: {
           from: null,
@@ -1543,9 +1588,13 @@ const actions: Actions = {
           parent: target.parent,
         },
       })
-      if (ans?.Draft) openDraftInCompose(ans.Draft, returnTo)
+      // A superseded BeginDraft may already exist on the server. Leave it in
+      // Drafts rather than discarding a draft the user never got to inspect.
+      if (draftOpenRequest === request && ans?.Draft) openDraftInCompose(ans.Draft, returnTo)
     } catch (err) {
-      handleError(err, "Couldn't start draft.")
+      if (draftOpenRequest === request) handleError(err, "Couldn't start draft.")
+    } finally {
+      if (draftOpenRequest === request) cancelDraftOpen()
     }
   },
 
@@ -1616,6 +1665,7 @@ const actions: Actions = {
   async sendCompose() {
     const c = state.compose
     if (!c || c.sending) return
+    cancelDraftOpen()
     const toList = parseRecipientInput(c.toText)
     if (toList.length === 0) {
       c.error = "Add at least one recipient in To."
@@ -1684,6 +1734,7 @@ const actions: Actions = {
   async discardCompose() {
     const c = state.compose
     if (!c || c.sending) return
+    cancelDraftOpen()
     if (c.saving) {
       if (c.savePromise) await c.savePromise
       if (state.compose !== c) return
@@ -1709,6 +1760,7 @@ const actions: Actions = {
   },
 
   closeCompose() {
+    cancelDraftOpen()
     void closeComposeFlow()
   },
 
@@ -1924,6 +1976,7 @@ window.addEventListener("keydown", (ev) => {
       actions.exitSearch()
       return
     }
+    if (draftOpenRequest) cancelDraftOpen()
     if (state.cursorKey !== null) {
       ev.preventDefault()
       state.cursorKey = null

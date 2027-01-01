@@ -591,6 +591,8 @@ async function loadSearch(
   opts: { quiet?: boolean; preserveScroll?: boolean } = {},
 ): Promise<void> {
   const { quiet = false, preserveScroll = false } = opts
+  const wasPendingOrFailed = state.loadingList || state.listError !== ""
+  const wasLoadingMore = state.loadingMore
   const epoch = ++state.epoch
   if (more) state.loadingMore = true
   else if (!quiet) {
@@ -601,8 +603,10 @@ async function loadSearch(
     state.searchNext = null
     state.cursorKey = null
   }
-  state.listError = ""
-  if (!quiet) render(more || preserveScroll)
+  if (!quiet) {
+    state.listError = ""
+    render(more || preserveScroll)
+  }
 
   try {
     const ans = await cmd<{ SearchPage: SearchPageData }>({
@@ -619,6 +623,7 @@ async function loadSearch(
     state.searchHits = more ? [...state.searchHits, ...p.hits] : p.hits
     state.searchTotal = p.total
     state.searchNext = p.more ? p.next : null
+    state.listError = ""
     state.loadingList = false
     state.loadingMore = false
     if (quiet) {
@@ -636,9 +641,21 @@ async function loadSearch(
     if (epoch !== state.epoch || state.searchQuery === null || err instanceof AuthError) return
     state.loadingList = false
     state.loadingMore = false
-    if (quiet) return
+    if (quiet && !wasPendingOrFailed) {
+      if (wasLoadingMore) render(preserveScroll)
+      return
+    }
     state.listError = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
     render(more || preserveScroll)
+  }
+}
+
+async function refreshActiveList(): Promise<void> {
+  if (state.searchQuery !== null) {
+    viewNeedsQuietReload = true
+    await loadSearch(state.searchQuery, false, { quiet: true, preserveScroll: true })
+  } else {
+    await loadView({ quiet: true, preserveScroll: true })
   }
 }
 
@@ -649,11 +666,7 @@ function scheduleRefresh(): void {
     if (state.screen === "login" || state.screen === "loading") return
     try {
       await loadDirectory()
-      if (state.searchQuery !== null) {
-        await loadSearch(state.searchQuery, false, { quiet: true, preserveScroll: true })
-      } else {
-        await loadView({ quiet: true, preserveScroll: true })
-      }
+      await refreshActiveList()
       if (state.screen === "reader" && state.reader) {
         await refreshReader(state.reader.key)
       }
@@ -1341,7 +1354,7 @@ const actions: Actions = {
     try {
       const res = await cmd<unknown>({ CheckNow: { account: account ?? null, report_queued: true } })
       await loadDirectory()
-      await loadView({ quiet: true, preserveScroll: true })
+      await refreshActiveList()
       showToast(res === "Queued" ? "Check queued" : "Mail checked")
     } catch (err) {
       await loadDirectory().catch(() => {})

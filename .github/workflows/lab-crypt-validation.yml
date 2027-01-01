@@ -1,0 +1,153 @@
+name: Crypt contribution validation
+on:
+  push:
+    branches: ['ci/crypt-web-search-cancel']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-contribution-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-search-cancel
+  SOURCE_SHA: 9900c0499e15f1ef3abaedf2e3bc8eee0bc20cfd
+jobs:
+  verify-source:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/crypt-web-search-cancel' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify reviewed branch points to immutable public commit
+        shell: bash
+        env:
+          BRANCH: ${{ env.SOURCE_BRANCH }}
+          SHA: ${{ env.SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^(fix|feat|feature|contrib|qa)/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$BRANCH"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$BRANCH")"
+          [[ "$actual" == "$SHA"$'\t'"refs/heads/$BRANCH" ]]
+  web:
+    name: Web tests and build (${{ matrix.os }})
+    needs: verify-source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        env:
+          SHA: ${{ env.SOURCE_SHA }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Test, typecheck and build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+
+  native:
+    name: Test + release build (${{ matrix.platform }})
+    needs: verify-source
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, platform: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, platform: linux-arm64}
+          - {runner: macos-26, platform: macos-arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      BLOOD_JOBS: '1'
+      BLOOD_TOOLCHAIN_AUTO: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, inherited pin
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA and record pins
+        env:
+          SHA: ${{ env.SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          cat VERSION
+          grep -E '^VERSION=|^COMMIT=|^SRC_SHA256=' scripts/install-toolchain.sh
+          openssl dgst -sha256 -r scripts/install-toolchain.sh workspace.blood web/bun.lock
+      - name: Install Linux build prerequisites from upstream CI
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 lld-20 pkg-config curl unzip squashfs-tools desktop-file-utils \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            libsqlite3-dev libssl-dev || \
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 pkg-config curl unzip squashfs-tools desktop-file-utils \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            libsqlite3-dev libssl-dev
+          compiler="$(command -v clang-20 || command -v clang-19)"
+          echo "BLOOD_CC=$compiler" >> "$GITHUB_ENV"
+          "$compiler" --version
+      - name: Select macOS compiler
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          compiler="$(xcrun --find clang)"
+          echo "BLOOD_CC=$compiler" >> "$GITHUB_ENV"
+          "$compiler" --version
+      - name: Install pinned SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/install-toolchain.sh
+          .toolchain/blood-*/bin/blood --version
+      - name: Type and ownership check on actual pinned toolchain
+        run: ./scripts/b --all-errors check
+      - name: Full native regression tests
+        run: |
+          set -euo pipefail
+          ./scripts/b --all-errors test --release 2>&1 | tee "$RUNNER_TEMP/crypt-tests.log"
+          grep -Eq 'executed=[1-9][0-9]* .*failed=0 .*refused=0' "$RUNNER_TEMP/crypt-tests.log"
+      - name: Build native release and smoke-test under empty HOME
+        env:
+          CRYPT_BUILD_NUMBER: '0'
+        run: |
+          set -euo pipefail
+          export CRYPT_RELEASE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          [[ "$CRYPT_RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          ./scripts/build --release
+          file out/blood-crypt
+          empty_home="$(mktemp -d "$RUNNER_TEMP/crypt-home.XXXXXX")"
+          got="$(env -i HOME="$empty_home" PATH=/usr/bin:/bin out/blood-crypt --version)"
+          test "$got" = "Crypt $CRYPT_RELEASE_VERSION (0)"
+          test -z "$(ls -A "$empty_home")"
+          openssl dgst -sha256 -r out/blood-crypt | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '%s: native release and version smoke PASS\n' "$got" >> "$GITHUB_STEP_SUMMARY"
+

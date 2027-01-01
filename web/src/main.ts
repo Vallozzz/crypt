@@ -1633,7 +1633,7 @@ const actions: Actions = {
         }
       }
     }
-    if (state.compose !== c) return
+    if (state.compose !== c || c.sending) return
     c.sending = true
     c.error = ""
     render()

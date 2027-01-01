@@ -501,7 +501,10 @@ function resetSearchState(): void {
 
 async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?: boolean } = {}): Promise<void> {
   const { more = false, quiet = false, preserveScroll = false } = opts
-  const epoch = ++state.epoch
+  // Every request gets a new local generation for rejecting late responses.
+  // A continuation cursor, however, requires the epoch of its originating View.
+  const request = ++state.epoch
+  const epoch = more ? (state.view?.epoch ?? request) : request
   if (more) state.loadingMore = true
   else {
     state.loadingMore = false
@@ -538,7 +541,7 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
       }),
       isDraftsScope(state) && !more ? loadDraftRows() : Promise.resolve(),
     ])
-    if (epoch !== state.epoch) return
+    if (request !== state.epoch) return
     if (!more) {
       viewNeedsReload = false
       viewNeedsQuietReload = false
@@ -572,7 +575,7 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
       updateTitle()
     }
   } catch (err) {
-    if (epoch !== state.epoch || err instanceof AuthError) return
+    if (request !== state.epoch || err instanceof AuthError) return
     state.loadingList = false
     state.loadingMore = false
     if (more) {

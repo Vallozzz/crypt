@@ -946,10 +946,11 @@ async function submitMailAction(
   key: ConvKey,
   action: "Archive" | "Trash" | { Spam: boolean } | { Read: boolean } | { Star: boolean },
   opts: { opened?: boolean; silent?: boolean; toastLabel?: string; retried?: boolean } = {},
+  scope = triageScope(),
 ): Promise<void> {
   const payload: Record<string, unknown> = {
     key,
-    scope: triageScope(),
+    scope,
     revision: state.revision,
     action,
   }
@@ -983,7 +984,7 @@ async function submitMailAction(
   } catch (err) {
     if (err instanceof CommandFault && isStaleFault(err.fault) && !opts.retried) {
       await loadDirectory()
-      await submitMailAction(key, action, { ...opts, retried: true })
+      await submitMailAction(key, action, { ...opts, retried: true }, scope)
       return
     }
     if (!opts.silent) handleError(err)

@@ -1,0 +1,149 @@
+name: Crypt web validation (Windows and macOS)
+on:
+  push:
+    branches: ['ci/web-provider-draft-open']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-cross-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-provider-draft-open
+  SOURCE_SHA: '4b08372bd7a4c1770f07cc4a7206eb6511033497'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-provider-draft-open' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run fifteen provider draft DOM regressions
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          node -p 'process.platform + " " + process.arch'
+          test_dir="$(node -e 'const fs=require("node:fs"),path=require("node:path"); process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"crypt-dom-")).split(path.sep).join("/"))')"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@21.0.4
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url';
+          import path from 'node:path';
+          import assert from 'node:assert/strict';
+          import { readFileSync, readdirSync } from 'node:fs';
+          const { Window } = await import(process.env.HAPPY_DOM_MODULE ? pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href : 'happy-dom');
+          const assets = path.resolve(process.env.CRYPT_WEB_DIST || 'web/dist', 'assets');
+          const bundle = process.env.CRYPT_BUNDLE || path.join(assets, readdirSync(assets).find(name => /^app-.*\.js$/.test(name)));
+          const js = readFileSync(bundle, 'utf8');
+          const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+          const until = async (fn, msg) => { for (let i=0;i<200;i++) { if (fn()) return; await tick(); } throw Error(msg); };
+          const acct = {info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'};
+          const count = {total:0,unread:0};
+          const directory = {keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count};
+          const view = {first_ordinal:0,first_conversation:0,revision:1,epoch:1,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:'Drafts',rows_total:0,count,rows:[],next:null,tabs:[],active_tab:null};
+          const draft = (id, body, revision=1) => ({server:'Local',other_version:null,quote:'',from:'a@example.invalid',id,account:'a',revision,mode:'New',fields:{to:['recipient@example.invalid'],cc:[],bcc:[],subject:'Synthetic draft',body},thread:'thread-1',parent_id:null,refs:[],attachments:[]});
+          const row = (local, synced) => ({on_server:synced,account:'a',id:local?'local-draft':'provider-entry',local,revision:local?4:0,conversation:'thread-1',to:['recipient@example.invalid'],subject:'Synthetic draft',preview:'Existing synthetic words',date:1});
+          let failures=0;
+          for (const scenario of ['provider-click','provider-keyboard','provider-save','provider-readonly','provider-not-downloaded','local-click','local-synced-keyboard','provider-blank-close','provider-attachment-close','local-blank-close','fresh-blank-close','provider-explicit-discard','provider-late-scope','provider-late-begin','provider-duplicate']) {
+           const local=scenario.startsWith('local-');
+           const entry=row(local,scenario==='local-synced-keyboard');
+           const blank=scenario.includes('blank-close')||scenario==='provider-attachment-close';
+           const fresh=scenario==='fresh-blank-close';
+           if(blank){entry.preview='';entry.subject='';entry.to=[];}
+           const answerDraft=(id,revision)=>{const d=draft(id,blank?'':'Existing synthetic words',revision);if(blank){d.fields.subject='';d.fields.to=[];}if(scenario==='provider-attachment-close')d.attachments=[{id:'attachment-1',name:'synthetic.txt',size:12}];return d;};
+           const window=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}});
+           const calls=[], caught=[], openCalls=[], saves=[], discards=[];
+           let release; const gate=new Promise(resolve=>{release=resolve}); const delayed=['provider-late-scope','provider-late-begin','provider-duplicate'].includes(scenario);
+           window.addEventListener('error',e=>caught.push(String(e.error||e.message)));
+           window.WebSocket=class extends window.EventTarget{close(){}};
+           window.fetch=async (url,options)=>{
+            if(url==='/api/info') return new Response(JSON.stringify({version:'0.3.10',protocol:1,local:true}));
+            assert.equal(url,'/api/command');
+            const {command}=JSON.parse(options.body), key=typeof command==='string'?command:Object.keys(command)[0]; calls.push(key);
+            let answer;
+            switch(key){
+             case 'Directory':answer={Directory:directory};break;
+             case 'View':answer={View:view};break;
+             case 'DraftRows':answer={DraftRows:[entry]};break;
+             case 'GetDraft':openCalls.push(command);if(command.GetDraft!=='local-draft')return new Response(JSON.stringify({fault:'Invalid'}));answer={Draft:answerDraft('local-draft',blank?1:4)};break;
+             case 'ContinueDraft':openCalls.push(command);if(delayed)await gate;assert.deepEqual(command.ContinueDraft,{account:'a',entry:'provider-entry'});if(scenario==='provider-readonly')return new Response(JSON.stringify({fault:'ReadOnly'}));if(scenario==='provider-not-downloaded')return new Response(JSON.stringify({fault:{Provider:{reason:'hydrateOriginal'}}}));answer={Draft:answerDraft('continued-local-id',1)};break;
+             case 'BeginDraft':answer={Draft:answerDraft('fresh-id',1)};break;
+             case 'DiscardDraft':discards.push(command.DiscardDraft);answer='Removed';break;
+             case 'SaveDraft':saves.push(command.SaveDraft);answer={Draft:draft(command.SaveDraft.id,command.SaveDraft.fields.body,command.SaveDraft.revision+1)};break;
+             default:throw Error('Unexpected '+key);
+            }
+            return new Response(JSON.stringify({answer}));
+           };
+           const d=window.document;d.body.innerHTML='<div id="app"></div>';
+           const q=s=>d.querySelector(s), compose=()=>q('textarea[aria-label="Message body"]');
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new window.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}));
+           const input=(target,value)=>{target.value=value;target.dispatchEvent(new window.Event('input',{bubbles:true}));};
+           try {
+            window.eval(js);await until(()=>q('.mail-bar-compose'),'compose button missing');
+            if(fresh){q('.mail-bar-compose').click();await until(compose,'fresh editor missing');key(window,'Escape');await until(()=>!compose(),'fresh blank close missing');assert.deepEqual(discards,[{id:'fresh-id',revision:1}]);assert.deepEqual(caught,[]);console.log('PASS',scenario,calls.join(' -> '));continue;}
+            key(window,'k',true);await until(()=>q('#palette-input'),'palette missing');input(q('#palette-input'),'Drafts');
+            const cmd=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent==='Drafts');assert(cmd);cmd.click();
+            await until(()=>q('.mail-row'),'draft row missing');
+            if(scenario.endsWith('keyboard')){key(window,'j');key(window,'Enter');}else q('.mail-row').click();
+            await until(()=>openCalls.length>0,'draft request missing');
+            if(delayed){
+             assert.deepEqual(openCalls,[{ContinueDraft:{account:'a',entry:'provider-entry'}}]);
+             if(scenario==='provider-duplicate'){q('.mail-row').click();await tick();release();await until(compose,'continued draft missing');assert.equal(openCalls.length,1);}
+             if(scenario==='provider-late-scope'){key(window,'k',true);await until(()=>q('#palette-input'),'palette missing');input(q('#palette-input'),'Inbox');const inbox=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent==='Inbox');assert(inbox);inbox.click();await until(()=>!q('.mail-row'),'scope did not change');const rows=calls.filter(x=>x==='DraftRows').length;release();await until(()=>calls.filter(x=>x==='DraftRows').length>rows,'stale continuation draft rows not refreshed');assert(!compose(),'superseded continuation reopened');}
+             if(scenario==='provider-late-begin'){q('.mail-bar-compose').click();await until(compose,'new draft missing');input(compose(),'CURRENT UNSAVED BODY');const rows=calls.filter(x=>x==='DraftRows').length;release();await until(()=>calls.filter(x=>x==='DraftRows').length>rows,'stale continuation draft rows not refreshed');assert.equal(compose()?.value,'CURRENT UNSAVED BODY','superseded continuation replaced newer composer');}
+             assert.deepEqual(discards,[]);assert.deepEqual(caught,[]);console.log('PASS',scenario,calls.join(' -> '));continue;
+            }
+            await until(()=>compose()||q('#toast-slot')?.textContent,'editor or request error missing');
+            assert.deepEqual(openCalls,[local?{GetDraft:'local-draft'}:{ContinueDraft:{account:'a',entry:'provider-entry'}}]);
+            if(scenario==='provider-readonly'||scenario==='provider-not-downloaded'){
+             await until(()=>d.body.textContent.includes(scenario==='provider-readonly'?'This mailbox is read-only.':'hydrateOriginal'),'provider fault not shown');
+             assert(!compose(),'refused provider draft opened composer');assert(q('.mail-row'),'draft list lost');assert.equal(saves.length,0);
+            } else {
+             await until(compose,'editor missing');assert.equal(compose().value,blank?'':'Existing synthetic words');assert.equal(q('input[aria-label="Subject"]').value,blank?'':'Synthetic draft');assert.equal(q('input[aria-label="To"]').value,blank?'':'recipient@example.invalid');
+             if(blank){key(window,'Escape');await until(()=>!compose(),'existing blank close missing');assert.deepEqual(discards,[],'closing existing draft must not discard it');}
+             if(scenario==='provider-explicit-discard'){const discard=[...d.querySelectorAll('.compose-footer button')].find(x=>x.textContent==='Discard');assert(discard);discard.click();await until(()=>!compose(),'explicit discard did not close');assert.deepEqual(discards,[{id:'continued-local-id',revision:1}]);}
+             if(scenario==='provider-save'){input(compose(),'Edited synthetic draft');const save=[...d.querySelectorAll('.compose-footer button')].find(x=>x.textContent==='Save draft');assert(save);save.click();await until(()=>saves.length===1,'save missing');assert.equal(saves[0].id,'continued-local-id');assert.equal(saves[0].revision,1);assert.equal(saves[0].fields.body,'Edited synthetic draft');}
+            }
+            assert.deepEqual(caught,[]);console.log('PASS',scenario,calls.join(' -> '));
+           }catch(e){failures++;console.log('FAIL',scenario,e.message,calls.join(' -> '),'errors:',caught);}finally{release();await tick();await window.happyDOM.abort();await window.happyDOM.close();}
+          }
+          process.exitCode=failures?1:0;
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$(node -p 'require("node:path").resolve("dist").split(require("node:path").sep).join("/")')"
+          node "$test_dir/repro.mjs"

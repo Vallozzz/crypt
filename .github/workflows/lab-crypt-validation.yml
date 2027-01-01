@@ -13,7 +13,7 @@ env:
 jobs:
   web:
     if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/crypt-web-search-cancel' && github.event_name == 'push'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 15
     defaults:
       run:

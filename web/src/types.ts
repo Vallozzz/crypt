@@ -261,6 +261,7 @@ export interface RichBodyData {
 }
 
 export interface ReaderPage {
+  next: string | null
   earlier: string | null
   failure: string | null
   failed: number
@@ -415,6 +416,9 @@ export interface ReaderState {
   backLabel: string
   loading: boolean
   loadingEarlier: boolean
+  tail: boolean
+  refreshing: boolean
+  refreshPending: boolean
   error: string
   page: ReaderPage | null
   bodies: Map<string, string>

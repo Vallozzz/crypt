@@ -32,6 +32,7 @@ import type {
   DraftRowData,
   MessageAttachment,
   PaletteMode,
+  ReaderPage,
   ReaderWithBodiesData,
   RichBodyData,
   SearchPageData,
@@ -664,6 +665,48 @@ function scheduleRefresh(): void {
   }, 300)
 }
 
+// ReaderWithBodies pages forward. Long conversations instead open at their
+// end, and fetch earlier pages backwards using the store's exclusive cursor.
+async function readLatest(key: ConvKey, tail = false, previous: ReaderPage | null = null): Promise<ReaderWithBodiesData & { tail: boolean; hadUnread: boolean }> {
+  let hadUnread = false
+  if (!tail) {
+    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
+      ReaderWithBodies: { key, after: null, bodies: null },
+    })
+    const { page } = ans.ReaderWithBodies
+    hadUnread = page.messages.some((m) => m.header.unread)
+    if (!page.next) return { ...ans.ReaderWithBodies, tail: false, hadUnread }
+  }
+  const ans = await cmd<{ Reader: ReaderPage }>({ ReaderTail: { key } })
+  let page = ans.Reader
+  hadUnread ||= page.messages.some((m) => m.header.unread)
+  // Keep the loaded history boundary, not just its count. Re-read the current
+  // windows instead of retaining messages that may have disappeared on the server.
+  // Allow one extra page if the anchor was deleted or many dates are tied.
+  const oldest = previous?.messages[0]?.header
+  const budget = previous ? previous.messages.length + 200 : 0
+  while (oldest && page.earlier && page.messages.length < budget &&
+      !page.messages.some((m) => m.header.id === oldest.id) &&
+      (page.messages[0]?.header.date ?? -Infinity) >= oldest.date) {
+    const before = page.earlier
+    const { Reader: prev } = await cmd<{ Reader: ReaderPage }>({ ReaderEarlier: { key, before } })
+    if (prev.revision !== page.revision || prev.earlier === before) throw new Error("Conversation changed — try again.")
+    const seen = new Set(page.messages.map((m) => m.header.id))
+    const added = prev.messages.filter((m) => !seen.has(m.header.id))
+    if (!added.length && prev.earlier) throw new Error("Conversation changed — try again.")
+    page = { ...page, earlier: prev.earlier, messages: [...added, ...page.messages] }
+  }
+  if (oldest) {
+    let boundary = page.messages.findIndex((m) => m.header.id === oldest.id)
+    if (boundary < 0) boundary = page.messages.findIndex((m) => m.header.date >= oldest.date)
+    if (boundary > 0) {
+      const messages = page.messages.slice(boundary)
+      page = { ...page, earlier: messages[0].header.id, messages }
+    }
+  }
+  return { page, bodies: [], tail: true, hadUnread }
+}
+
 async function openConversation(key: ConvKey): Promise<void> {
   const threads = visibleThreads()
   const idx = threads.findIndex((t) => t.key.account === key.account && t.key.id === key.id)
@@ -679,6 +722,9 @@ async function openConversation(key: ConvKey): Promise<void> {
     backLabel: backLabelForCurrentList(),
     loading: true,
     loadingEarlier: false,
+    tail: false,
+    refreshing: false,
+    refreshPending: false,
     error: "",
     page: null,
     bodies: new Map(),
@@ -692,11 +738,9 @@ async function openConversation(key: ConvKey): Promise<void> {
   render(getSkin(state.prefs.layout).hasSplitPane ? { list: true } : false)
 
   try {
-    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-      ReaderWithBodies: { key, after: null, bodies: null },
-    })
+    const { page, bodies, tail, hadUnread: initialUnread } = await readLatest(key)
     if (seq !== readerSeq || !state.reader) return
-    const { page, bodies } = ans.ReaderWithBodies
+    state.reader.tail = tail
     if (page.revision >= state.revision) state.revision = page.revision
     state.reader.page = page
     state.reader.loading = false
@@ -704,7 +748,7 @@ async function openConversation(key: ConvKey): Promise<void> {
       if (rich?.html) state.reader.bodies.set(mid, rich.html)
     }
     const msgs = page.messages
-    let hadUnread = false
+    let hadUnread = initialUnread || Boolean(threads[idx]?.facts.unread)
     for (const m of msgs) {
       if (m.header.unread) {
         hadUnread = true
@@ -735,24 +779,43 @@ async function openConversation(key: ConvKey): Promise<void> {
 }
 
 async function refreshReader(key: ConvKey): Promise<void> {
-  if (!state.reader || state.reader.key.account !== key.account || state.reader.key.id !== key.id) return
+  const r = state.reader
+  if (!r?.page || r.key.account !== key.account || r.key.id !== key.id) return
+  if (r.refreshing || r.loadingEarlier) {
+    r.refreshPending = true
+    return
+  }
+  r.refreshing = true
+  r.refreshPending = false
+  const before = r.page
   try {
-    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-      ReaderWithBodies: { key, after: null, bodies: null },
-    })
-    if (!state.reader || state.reader.key.account !== key.account || state.reader.key.id !== key.id) return
-    const { page, bodies } = ans.ReaderWithBodies
+    const { page, bodies, tail } = await readLatest(key, r.tail, before)
+    if (state.reader !== r) return
+    if (r.page !== before || r.loadingEarlier) {
+      r.refreshPending = true
+      return
+    }
+    if (page.revision < before.revision) return
     if (page.revision >= state.revision) state.revision = page.revision
-    state.reader.page = page
+    r.page = page
+    r.tail = tail
+    const ids = new Set(page.messages.map((m) => m.header.id))
+    for (const id of r.bodies.keys()) if (!ids.has(id)) r.bodies.delete(id)
     for (const [mid, rich] of bodies || []) {
-      if (rich?.html) state.reader.bodies.set(mid, rich.html)
+      if (rich?.html) r.bodies.set(mid, rich.html)
     }
     if (page.messages.length > 0) {
-      state.reader.expanded.add(page.messages[page.messages.length - 1].header.id)
+      r.expanded.add(page.messages[page.messages.length - 1].header.id)
     }
     render(true)
+    for (const m of page.messages) {
+      if (r.expanded.has(m.header.id)) void ensureMessageBody(key, m.header.id)
+    }
   } catch {
     // Ignore background reader refresh error
+  } finally {
+    r.refreshing = false
+    if (state.reader === r && r.refreshPending && !r.loadingEarlier) void refreshReader(key)
   }
 }
 
@@ -773,7 +836,7 @@ async function ensureMessageBody(key: ConvKey, messageId: string): Promise<void>
     } catch {
       // ignore
     } finally {
-      state.reader?.loadingBodies.delete(messageId)
+      r.loadingBodies.delete(messageId)
     }
     return
   }
@@ -784,14 +847,14 @@ async function ensureMessageBody(key: ConvKey, messageId: string): Promise<void>
       const ans = await cmd<{ RichBody: RichBodyData }>({
         RichBody: { key, message: messageId },
       })
-      if (state.reader && state.reader.key.id === key.id && ans?.RichBody?.html) {
-        state.reader.bodies.set(messageId, ans.RichBody.html)
-        render(true)
+      if (state.reader === r && r.page?.messages.some((m) => m.header.id === messageId) && ans?.RichBody?.html) {
+        r.bodies.set(messageId, ans.RichBody.html)
       }
     } catch {
       // Fall back to plain text
     } finally {
-      state.reader?.loadingBodies.delete(messageId)
+      r.loadingBodies.delete(messageId)
+      if (state.reader === r) render(true)
     }
   }
 }
@@ -1025,10 +1088,8 @@ async function resolveTargetForReply(
     return null
   }
   try {
-    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-      ReaderWithBodies: { key: cursorThread.key, after: null, bodies: null },
-    })
-    const msgs = ans.ReaderWithBodies.page.messages
+    const { page } = await readLatest(cursorThread.key)
+    const msgs = page.messages
     const last = msgs[msgs.length - 1]
     if (!last) return null
     return { account: cursorThread.key.account, parent: last.header.id }
@@ -1459,25 +1520,28 @@ const actions: Actions = {
     if (!r?.page?.earlier || r.loadingEarlier) return
     r.loadingEarlier = true
     render(true)
+    let reread = false
     try {
-      const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-        ReaderWithBodies: { key: r.key, after: r.page.earlier, bodies: null },
+      const before = r.page
+      const { Reader: prev } = await cmd<{ Reader: ReaderPage }>({
+        ReaderEarlier: { key: r.key, before: before.earlier },
       })
-      if (!state.reader || state.reader.key.id !== r.key.id || !state.reader.page) return
-      const prev = ans.ReaderWithBodies
-      const seen = new Set(state.reader.page.messages.map((m) => m.header.id))
-      const added = prev.page.messages.filter((m) => !seen.has(m.header.id))
-      state.reader.page.messages = [...added, ...state.reader.page.messages]
-      state.reader.page.earlier = prev.page.earlier
-      for (const [mid, rich] of prev.bodies || []) {
-        if (rich?.html) state.reader.bodies.set(mid, rich.html)
-      }
-      state.reader.loadingEarlier = false
-      render(true)
+      if (state.reader !== r || r.page !== before) return
+      const seen = new Set(before.messages.map((m) => m.header.id))
+      const added = prev.messages.filter((m) => !seen.has(m.header.id))
+      r.page = { ...before, messages: [...added, ...before.messages], earlier: prev.earlier, total: prev.total }
+      reread = prev.revision !== before.revision
     } catch (err) {
-      if (state.reader) state.reader.loadingEarlier = false
-      handleError(err, "Couldn't load earlier messages.")
-      render(true)
+      if (state.reader === r) {
+        handleError(err, "Couldn't load earlier messages.")
+        reread = err instanceof CommandFault && isStaleFault(err.fault)
+      }
+    } finally {
+      r.loadingEarlier = false
+      if (state.reader === r) {
+        render(true)
+        if (reread || r.refreshPending) void refreshReader(r.key)
+      }
     }
   },
 

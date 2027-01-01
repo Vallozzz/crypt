@@ -1,0 +1,139 @@
+name: Crypt web validation (Windows and macOS)
+on:
+  push:
+    branches: ['ci/web-view-pagination']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-cross-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-view-pagination
+  SOURCE_SHA: 'a5c13351759ae3c993e80a198cd595c63e695cd1'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-view-pagination' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run six mailbox pagination DOM regressions
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          node -p 'process.platform + " " + process.arch'
+          test_dir="$(node -e 'const fs=require("node:fs"),path=require("node:path"); process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"crypt-dom-")).split(path.sep).join("/"))')"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@20.0.10
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url';
+          import path from 'node:path';
+          import assert from 'node:assert/strict';
+          import { readFileSync, readdirSync } from 'node:fs';
+          const { Window } = await import(process.env.HAPPY_DOM_MODULE ? pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href : 'happy-dom');
+          const dir = path.resolve(process.env.CRYPT_WEB_DIST || 'web/dist', 'assets');
+          const js = readFileSync(path.join(dir, readdirSync(dir).find(n => /^app-.*\.js$/.test(n))), 'utf8');
+          const tick = () => new Promise(r => setTimeout(r, 0));
+          const until = async (fn, msg) => { for(let i=0;i<1000;i++){ if(fn())return; await tick(); } throw Error(msg); };
+          const deferred = () => {let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
+          const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'};
+          const count={total:82,unread:0};
+          const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count};
+          const thread=(id,subject)=>({key:{account:'a',id},facts:{account:'a',id,subject,date:0,category:'',team:false,unread:false,starred:false,attachment:false,invite:false,messages:1,sender:'Demo',preview:'',sender_address:'a@example.invalid',unread_count:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null});
+          const folderRows=(label)=>Array.from({length:82},(_,i)=>({Thread:thread(label+'-'+i,label+' '+i)}));
+          const scenarios=['three-pages','duplicate-click','search-return','navigate-pending','refresh-pending','real-stale-revision'];
+          let failures=0;
+          for(const scenario of scenarios){
+           const w=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}});
+           const d=w.document,q=s=>d.querySelector(s), subjects=()=>Array.from(d.querySelectorAll('.row-subject'),e=>e.textContent);
+           const more=()=>[...d.querySelectorAll('button')].find(x=>x.textContent.trim()==='Load more');
+           const calls=[],faults=[],caught=[];let ws, revision=1, searches=0, refreshes=0;
+           const pending=deferred();
+           w.addEventListener('error',e=>caught.push(String(e.error||e.message)));
+           w.WebSocket=class extends w.EventTarget{constructor(){super();ws=this;}close(){}};
+           const response=answer=>new Response(JSON.stringify({answer}));const fault=f=>new Response(JSON.stringify({fault:f}));
+           w.fetch=async(p,opt)=>{
+            if(p==='/api/info')return new Response(JSON.stringify({version:'0.3.10',protocol:1,local:true}));
+            assert.equal(p,'/api/command');const {command}=JSON.parse(opt.body);const key=typeof command==='string'?command:Object.keys(command)[0];
+            switch(key){
+            case 'Directory':return response({Directory:{...directory,revision}});
+            case 'DraftRows':return response({DraftRows:[]});
+            case 'SearchMail':searches++;return response({SearchPage:{revision,top:0,hits:[{row:thread('hit','Search result')}],total:1,more:false,next:null}});
+            case 'View':{
+             const v=command.View; const rev=revision; const label=v.route.scope==='Starred'?'Starred':revision===1?'Inbox':'Refreshed'; const rows=folderRows(label);
+             calls.push({epoch:v.epoch,after:v.after,scope:v.route.scope,rev});
+             let start=0, failure=null;
+             // Same strict page cursor contract as libs/post/list.blood q_parse_view_cursor.
+             if(v.after!==null){
+              const parts=v.after.split(':');
+              if(parts.length!==4||parts[0]!=='page'||!parts.slice(1).every(x=>/^\d+$/.test(x)))failure='Invalid';
+              else if(Number(parts[1])!==rev||Number(parts[2])!==v.epoch)failure='Stale';
+              else start=Number(parts[3]);
+              if(['duplicate-click','navigate-pending','refresh-pending'].includes(scenario))await pending.promise;
+              if(failure){faults.push(failure); return fault(failure);}
+             }else if(calls.length>1)refreshes++;
+             const limit=Math.min(Math.max(v.limit,1),100),end=Math.min(start+limit,rows.length);
+             return response({View:{first_ordinal:start,first_conversation:start,revision:rev,epoch:v.epoch,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:label,rows_total:rows.length,count,rows:rows.slice(start,end),next:end<rows.length?`page:${rev}:${v.epoch}:${end}`:null,tabs:[],active_tab:null}});
+            }
+            default:throw Error('Unexpected '+key);
+            }
+           };
+           d.body.innerHTML='<div id="app"></div>';
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}));
+           const input=(target,value)=>{target.value=value;target.dispatchEvent(new w.Event('input',{bubbles:true}));};
+           const palette=async(label,query='')=>{key(w,'k',true);await until(()=>q('#palette-input'),'palette missing');if(query)input(q('#palette-input'),query);const option=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent.startsWith(label));assert(option,'palette option '+label);option.click();};
+           const assertRows=(label,n)=>assert.deepEqual(subjects(),Array.from({length:n},(_,i)=>label+' '+i));
+           const page=async(n)=>{assert(more());more().click();await until(()=>subjects().length===n||faults.length,'page never settled');assertRows('Inbox',n);};
+           try{
+            w.eval(js);await until(()=>subjects().length===40,'first folder page missing');assertRows('Inbox',40);
+            if(scenario==='three-pages'){await page(80);await page(82);assert(!more());assert.equal(calls.length,3);assert.equal(calls[0].epoch,calls[1].epoch);assert.equal(calls[1].epoch,calls[2].epoch);}
+            else if(scenario==='duplicate-click'){const button=more();button.click();await until(()=>calls.length===2,'first pagination request missing');button.click();await tick();assert.equal(calls.length,2,'duplicate page request');pending.resolve();await until(()=>subjects().length===80||faults.length,'page never settled');assertRows('Inbox',80);}
+            else if(scenario==='search-return'){await palette('Search mail for','unique needle');await until(()=>subjects()[0]==='Search result','search missing');key(w,'Escape');await until(()=>subjects()[0]==='Inbox 0','inbox not restored');assert.equal(searches,1);assert.equal(calls.length,1);await page(80);}
+            else if(scenario==='navigate-pending'){more().click();await until(()=>calls.length===2,'page request missing');await palette('Starred');await until(()=>subjects()[0]==='Starred 0','starred missing');pending.resolve();await tick();await tick();assertRows('Starred',40);assert(!q('.toast-text')?.textContent?.includes('Mail changed'));assert(calls[2].epoch!==calls[0].epoch);assert.equal(faults.length,0,'old page was rejected despite unchanged revision');}
+            else if(scenario==='refresh-pending'){more().click();await until(()=>calls.length===2,'page request missing');revision=2;ws.dispatchEvent(new w.MessageEvent('message',{data:JSON.stringify({type:'notice'})}));await until(()=>subjects()[0]==='Refreshed 0','background refresh missing');pending.resolve();await tick();await tick();assertRows('Refreshed',40);assert.equal(refreshes,1);assert(calls[2].epoch!==calls[0].epoch);assert.equal(faults.length,0,'pre-refresh page was rejected despite matching snapshot');}
+            else if(scenario==='real-stale-revision'){revision=2;more().click();await until(()=>q('.toast-text')?.textContent==='Mail changed — try again.','real Stale not reported');assertRows('Inbox',40);assert.deepEqual(faults,['Stale']);ws.dispatchEvent(new w.MessageEvent('message',{data:JSON.stringify({type:'notice'})}));await until(()=>subjects()[0]==='Refreshed 0','refresh missing');more().click();await until(()=>subjects().length===80||faults.length===2,'new page missing');assertRows('Refreshed',80);assert.deepEqual(faults,['Stale']);}
+            assert.deepEqual(caught,[]);console.log('PASS',scenario,JSON.stringify(calls));
+           }catch(e){failures++;console.log('FAIL',scenario,e.message,JSON.stringify(calls),'faults:',faults,'errors:',caught)}
+           finally{pending.resolve();await w.happyDOM.abort();await w.happyDOM.close();}
+          }
+          process.exitCode=failures?1:0;
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$(node -p 'require("node:path").resolve("dist").split(require("node:path").sep).join("/")')"
+          node "$test_dir/repro.mjs"

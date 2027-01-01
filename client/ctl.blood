@@ -22,7 +22,8 @@ priv const CTL_USAGE: str = "usage: inboxctl [--profile PATH] COMMAND
   show ID [--max-chars N]                        Read conversation without marking read
   read ID [--max-chars N]                        Alias for show
   open ACCOUNT THREAD | open THREAD              Open conversation (marks read)
-  sync [NAME] [--once | --all]                   Trigger sync for one or all accounts
+  sync [ACCOUNT_ID] [--once] | sync --all       Trigger sync (may report incomplete)
+  sync [--once] -- ACCOUNT_ID                    Literal account ID beginning with '-'
   account list | rename ACCOUNT NAME | remove ACCOUNT --confirm
   mail act ACCOUNT THREAD SCOPE ACTION [BOX] [--confirm]
   mail draft-list [ACCOUNT] | draft-show ID | outgoing-list ACCOUNT | undo OP | undo-send OP
@@ -123,6 +124,66 @@ priv fn ctl_has_flag(args: Vec<str>, flag: str) -> bool {
     false
 }
 
+priv const CTL_SYNC_USAGE: str = "usage: inboxctl sync [ACCOUNT_ID] [--once] | sync --all
+       inboxctl sync [--once] -- ACCOUNT_ID
+Trigger sync; incomplete means the account has not caught up yet."
+
+/// The empty target means all accounts. Reject typos and conflicting scopes before opening a mailbox.
+priv fn ctl_sync_target(args: Vec<str>) -> Result<str, str> {
+    let target = ""
+    let once = false
+    let all = false
+    let literal = false
+    for arg in args {
+        if literal {
+            if arg == "" || target != "" { return .Err("expected at most one account ID") }
+            target = arg.clone()
+        } else if arg == "--" {
+            if all || target != "" { return .Err("-- must precede the sole account ID") }
+            literal = true
+        } else if arg == "--once" || arg == "--all" {
+            if once || all { return .Err("choose either --once or --all (at most once)") }
+            once = arg == "--once"
+            all = arg == "--all"
+        } else if arg.starts_with("-") {
+            return .Err("unknown sync option \"${arg}\"")
+        } else if arg == "" || target != "" {
+            return .Err("expected at most one account ID")
+        } else {
+            target = arg.clone()
+        }
+    }
+    if literal && target == "" { return .Err("expected an account ID after --") }
+    if all && target != "" { return .Err("--all cannot be combined with an account ID") }
+    .Ok(target)
+}
+
+/// A failed or malformed Directory reply is not an empty account list; validate the scope before syncing.
+priv fn ctl_sync_accounts(root: std.json.Value) -> Result<Vec<str>, str> {
+    let err = field(root, "err")
+    if !(err is .Null) { return .Err(mcpc_fault(err)) }
+    let accounts = field(field(field(root, "ok"), "Directory"), "accounts")
+    if !(accounts is .List { .. }) { return .Err("invalid account directory reply") }
+    let ids: Vec<str> = []
+    for i in 0..length(accounts) {
+        let id = wire_string(field(field(wire_at(accounts, i), "info"), "id"))
+        if id == "" || ids.contains(id) { return .Err("invalid account directory reply") }
+        ids.push(move id)
+    }
+    .Ok(ids)
+}
+
+/// Sync can succeed while a quota-limited pull has work left. Keep that distinct from caught up.
+priv fn ctl_sync_status(root: std.json.Value) -> Result<str, str> {
+    let err = field(root, "err")
+    if !(err is .Null) { return .Err(mcpc_fault(err)) }
+    match field(field(field(root, "ok"), "Synced"), "complete") {
+        .Bool { value: true } => .Ok("ok"),
+        .Bool { value: false } => .Ok("incomplete (not caught up)"),
+        _ => .Err("invalid sync reply"),
+    }
+}
+
 /// Runs a single backend session for `inboxctl`, executing either MCP stdio, one MCP tool, or a
 /// raw engine command. Discovers a live registered service first unless `demo` is set.
 priv enum CtlTask {
@@ -202,9 +263,13 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
             .Stopped => ctl_err("Crypt stopped before answering")
         }
         .Cmd { json, mode: om } => {
+            let is_sync = json.starts_with("{\"Sync\":")
             let .Some(raw) = exchange(tx, events, .Command { json }) else { return ctl_err("Crypt stopped before answering") }
             let root = json_value(raw)
-            if field(root, "ok") is .Null { return ctl_err(mcpc_fault(field(root, "err"))) }
+            if is_sync {
+                // Preserve the single-account command's raw JSON output, including complete:false.
+                if ctl_sync_status(root) is .Err(why) { return ctl_err(why) }
+            } else if field(root, "ok") is .Null { return ctl_err(mcpc_fault(field(root, "err"))) }
             if om == CtlOut.Json { ctl_println(mcpc_scrub_json(field(root, "ok"))) }
             else { ctl_println(raw) }
             0u8
@@ -225,17 +290,21 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
         }
         .SyncAll => {
             let .Some(raw) = exchange(tx, events, .Command { json: "\"Directory\"" }) else { return ctl_err("Crypt stopped before answering") }
-            let accs = field(field(field(json_value(raw), "ok"), "Directory"), "accounts")
+            let ids = match ctl_sync_accounts(json_value(raw)) {
+                .Ok(accounts) => accounts
+                .Err(why) => return ctl_err(why)
+            }
             let rc: u8 = 0
-            for i in 0..length(accs) {
-                let id = wire_string(field(field(wire_at(accs, i), "info"), "id"))
-                let .Some(sr) = exchange(tx, events, .Command { json: "{\"Sync\":${std.json.encode(id)}}" }) else { return 1u8 }
-                let sroot = json_value(sr)
-                if field(sroot, "ok") is .Null {
-                    std.sys.Stdio.eprintln("sync ${id}: ${mcpc_fault(field(sroot, "err"))}")
-                    rc = 1
-                } else {
-                    ctl_println("sync ${id}: ok")
+            for id in ids {
+                let .Some(sr) = exchange(tx, events, .Command { json: "{\"Sync\":${std.json.encode(id)}}" }) else {
+                    return ctl_err("Crypt stopped before answering")
+                }
+                match ctl_sync_status(json_value(sr)) {
+                    .Ok(status) => ctl_println("sync ${id}: ${status}")
+                    .Err(why) => {
+                        std.sys.Stdio.eprintln("sync ${id}: ${why}")
+                        rc = 1
+                    }
                 }
             }
             rc
@@ -1420,6 +1489,11 @@ pub fn ctl_main() -> u8
         return 0
     }
 
+    if cmd[0] == "sync" && cmd.len() == 2 && (cmd[1] == "--help" || cmd[1] == "-h") {
+        ctl_println(CTL_SYNC_USAGE)
+        return 0
+    }
+
     if !has_profile {
         let .Some(home) = default_home() else { return ctl_err("could not determine default profile directory; pass --profile PATH") }
         profile = home
@@ -1666,11 +1740,11 @@ pub fn ctl_main() -> u8
     }
     if verb == "sync" {
         // ctl_run_session enables auto_online (kc_load_all_sessions) for SyncAll and Sync commands.
-        let target = ""
-        for i in 0..rest.len() {
-            if !rest[i].starts_with("--") && target.len() == 0 { target = rest[i].clone() }
+        let target = match ctl_sync_target(rest) {
+            .Ok(account) => account
+            .Err(why) => return ctl_err("${why}\n${CTL_SYNC_USAGE}")
         }
-        if target.len() == 0 || ctl_has_flag(rest, "--all") {
+        if target.len() == 0 {
             return ctl_exec(profile, false, false, true, .SyncAll)
         }
         return ctl_exec(profile, false, false, true, .Cmd { json: "{\"Sync\":${std.json.encode(target)}}", mode: .CmdOk })
@@ -1694,4 +1768,90 @@ pub fn ctl_main() -> u8
     if verb == "mail" { return ctl_mail(profile, rest) }
 
     ctl_err("unknown command \"${verb}\"; run \"inboxctl help\"")
+}
+
+test "inboxctl sync accepts only one unambiguous account scope" {
+    assert ctl_sync_target([]) == .Ok("")
+    assert ctl_sync_target(["--once"]) == .Ok("")
+    assert ctl_sync_target(["--all"]) == .Ok("")
+    assert ctl_sync_target(["work"]) == .Ok("work")
+    assert ctl_sync_target(["work", "--once"]) == .Ok("work")
+    assert ctl_sync_target(["--once", "work"]) == .Ok("work")
+    assert ctl_sync_target(["--", "-work"]) == .Ok("-work")
+    assert ctl_sync_target(["--once", "--", "-work"]) == .Ok("-work")
+    assert ctl_sync_target(["--", "--all"]) == .Ok("--all")
+    let invalid_args: Vec<Vec<str>> = [
+        ["--until-caught-up"], ["--typo"], ["-x"], ["--help", "work"],
+        ["--all", "--once"], ["--all", "--all"], ["--once", "--once"],
+        ["work", "--all"], ["work", "personal"], [""],
+        ["--"], ["--once", "--"], ["--all", "--", "work"],
+        ["work", "--", "personal"], ["--", "work", "--once"],
+    ]
+    for bad in invalid_args { assert ctl_sync_target(bad) is .Err(_) }
+}
+
+test "inboxctl sync all rejects malformed and failed directory replies" {
+    assert ctl_sync_accounts(json_value("{\"ok\":{\"Directory\":{\"accounts\":[]}}}")) == .Ok([])
+    assert ctl_sync_accounts(json_value("{\"ok\":{\"Directory\":{\"accounts\":[{\"info\":{\"id\":\"a\"}},{\"info\":{\"id\":\"b\"}}]}}}")) == .Ok(["a", "b"])
+    for bad in ["{\"err\":\"Storage\"}", "not JSON", "{\"ok\":{}}",
+        "{\"ok\":{\"Directory\":{\"accounts\":{}}}}",
+        "{\"ok\":{\"Directory\":{\"accounts\":[{\"info\":{\"id\":\"\"}}]}}}",
+        "{\"ok\":{\"Directory\":{\"accounts\":[{\"info\":{\"id\":7}}]}}}",
+        "{\"ok\":{\"Directory\":{\"accounts\":[{\"info\":{\"id\":\"a\"}},{\"info\":{\"id\":\"a\"}}]}}}",
+    ] { assert ctl_sync_accounts(json_value(bad)) is .Err(_) }
+}
+
+test "inboxctl sync distinguishes a bounded incomplete pull from caught up" {
+    assert ctl_sync_status(json_value("{\"ok\":{\"Synced\":{\"complete\":true}}}")) == .Ok("ok")
+    assert ctl_sync_status(json_value("{\"ok\":{\"Synced\":{\"complete\":false}}}")) == .Ok("incomplete (not caught up)")
+    for bad in ["{\"err\":\"Offline\"}", "{\"err\":{\"RateLimited\":{\"seconds\":60}}}", "not JSON",
+        "{\"ok\":\"Configured\"}", "{\"ok\":{\"Synced\":{}}}", "{\"ok\":{\"Synced\":{\"complete\":\"false\"}}}",
+    ] { assert ctl_sync_status(json_value(bad)) is .Err(_) }
+}
+
+
+/// Feed command replies through the real CLI dispatch without a live mailbox or provider.
+priv fn ctl_sync_test_dispatch(replies: Vec<str>, move task: CtlTask) -> (u8, Vec<str>)
+    needs { NativeKeychain, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    let cmds = std.sync.Channel.new<Work>(8)
+    let evs = std.sync.Channel.new<MailEvent>(8)
+    let tx = cmds.sink()
+    let rx = evs.sink()
+    for reply in replies { assert rx.try_send(.Answer { result: reply.clone() }) is .Ok(_) }
+    evs.close()
+    let rc = ctl_dispatch_task(tx, evs, move task)
+    cmds.close()
+    tx.release()
+    rx.release()
+    let issued: Vec<str> = []
+    let work = std.sync.Channel.into_vec(move cmds)
+    for cmd in work {
+        if cmd is .Command { json } { issued.push(json.clone()) }
+    }
+    let _ = std.sync.Channel.into_vec(move evs)
+    (rc, move issued)
+}
+
+test "inboxctl SyncAll dispatch handles complete incomplete failed and missing replies" {
+    provide { std.sys.Host, NativeKeychain } {
+        let d = "{\"ok\":{\"Directory\":{\"accounts\":[{\"info\":{\"id\":\"a\"}},{\"info\":{\"id\":\"b\"}},{\"info\":{\"id\":\"c\"}}]}}}"
+        let done = "{\"ok\":{\"Synced\":{\"complete\":true}}}"
+        let more = "{\"ok\":{\"Synced\":{\"complete\":false}}}"
+        let (rc, requests) = ctl_sync_test_dispatch([d.clone(), done.clone(), more.clone(), "{\"err\":\"Offline\"}"], .SyncAll)
+        assert rc == 1 && requests == ["\"Directory\"", "{\"Sync\":\"a\"}", "{\"Sync\":\"b\"}", "{\"Sync\":\"c\"}"]
+        let (ok, all_requests) = ctl_sync_test_dispatch([d.clone(), done.clone(), more.clone(), done.clone()], .SyncAll)
+        assert ok == 0 && all_requests == requests
+        let (bad, declined) = ctl_sync_test_dispatch(["{\"err\":\"Storage\"}"], .SyncAll)
+        assert bad == 1 && declined == ["\"Directory\""]
+        let (malformed, no_pull) = ctl_sync_test_dispatch(["{\"ok\":{\"Directory\":{\"accounts\":{}}}}"], .SyncAll)
+        assert malformed == 1 && no_pull == declined
+        let (stopped, one_pull) = ctl_sync_test_dispatch([d.clone()], .SyncAll)
+        assert stopped == 1 && one_pull == ["\"Directory\"", "{\"Sync\":\"a\"}"]
+        let (invalid, invalid_requests) = ctl_sync_test_dispatch([d.clone(), "{\"ok\":{}}", more.clone(), done.clone()], .SyncAll)
+        assert invalid == 1 && invalid_requests == requests
+        let (target_rc, target_requests) = ctl_sync_test_dispatch([more.clone()], .Cmd { json: "{\"Sync\":\"b\"}", mode: .CmdOk })
+        assert target_rc == 0 && target_requests == ["{\"Sync\":\"b\"}"]
+        let (target_bad, target_bad_requests) = ctl_sync_test_dispatch(["{\"ok\":{}}"], .Cmd { json: "{\"Sync\":\"b\"}", mode: .CmdOk })
+        assert target_bad == 1 && target_bad_requests == target_requests
+    }
 }

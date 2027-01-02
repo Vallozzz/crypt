@@ -114,6 +114,7 @@ let toastSeq = 0
 let autosaveTimer: number | null = null
 let refreshTimer: number | null = null
 let readerSeq = 0
+let paletteQuerySeq = 0
 
 function wireScope(scope: string): unknown {
   if (scope === "@inboxes") return "Inboxes"
@@ -305,6 +306,21 @@ function renderOverlay(): void {
     overlaySlot.appendChild(renderFolders(state, actions))
   }
   syncOverlayClass()
+}
+
+// An alias change can affect the alias/account and From pickers, but not a
+// different account's picker or an unrelated command palette.
+function refreshSenderPalette(account: string): void {
+  const mode = state.palette
+  if (
+    mode.kind !== "aliasAccount" &&
+    !((mode.kind === "aliases" || mode.kind === "fromDraft" || mode.kind === "fromDefault") && mode.account === account)
+  ) return
+  const listEl = document.getElementById("palette-list")
+  if (listEl) {
+    const items = renderPaletteList(listEl, state, actions)
+    state.paletteIndex = Math.max(0, Math.min(state.paletteIndex, items.length - 1))
+  }
 }
 
 function renderToast(): void {
@@ -1290,6 +1306,7 @@ const actions: Actions = {
   },
 
   setPaletteQuery(q: string) {
+    paletteQuerySeq += 1
     state.paletteQuery = q
     state.paletteIndex = 0
     const listEl = document.getElementById("palette-list")
@@ -1904,15 +1921,25 @@ const actions: Actions = {
   },
 
   async addSenderAlias(account: string, pattern: string) {
+    const submittedPalette = state.palette
+    const submittedQuerySeq = paletteQuerySeq
     try {
       await cmd({ AddSenderAlias: { account, pattern, name: "" } })
       await loadDirectory()
-      state.paletteQuery = ""
-      state.paletteIndex = 0
-      const input = document.getElementById("palette-input") as HTMLInputElement | null
-      if (input) input.value = ""
-      const listEl = document.getElementById("palette-list")
-      if (listEl) renderPaletteList(listEl, state, actions)
+      // Clear only the input that submitted this alias. It may have been
+      // edited again, or replaced by another palette while the call ran.
+      if (
+        state.palette === submittedPalette &&
+        submittedPalette.kind === "aliases" && submittedPalette.account === account &&
+        paletteQuerySeq === submittedQuerySeq
+      ) {
+        paletteQuerySeq += 1
+        state.paletteQuery = ""
+        state.paletteIndex = 0
+        const input = document.getElementById("palette-input") as HTMLInputElement | null
+        if (input) input.value = ""
+      }
+      refreshSenderPalette(account)
       showToast(`Added ${pattern}`)
     } catch (err) {
       handleError(err, "Couldn't add alias.")
@@ -1923,8 +1950,7 @@ const actions: Actions = {
     try {
       await cmd({ RemoveSenderAlias: { account, pattern } })
       await loadDirectory()
-      const listEl = document.getElementById("palette-list")
-      if (listEl) renderPaletteList(listEl, state, actions)
+      refreshSenderPalette(account)
       showToast(`Removed ${pattern}`)
     } catch (err) {
       handleError(err, "Couldn't remove alias.")

@@ -43,7 +43,7 @@ import type {
 import { renderBand } from "./views/band"
 import { canPickFrom } from "./views/compose"
 import { renderFolders } from "./views/folders"
-import { draftCursorId, isDraftsScope, threadCursorId } from "./views/list"
+import { draftCursorId, draftListThreads, isDraftsScope, threadCursorId } from "./views/list"
 import { renderLogin } from "./views/login"
 import { renderPalette, renderPaletteList } from "./views/palette"
 import { renderSettings } from "./views/settings"
@@ -135,9 +135,7 @@ function listCursorIds(): string[] {
     const ids = state.draftRows
       .filter((d) => !scopeAccount || d.account === scopeAccount)
       .map((d) => draftCursorId(d.id))
-    for (const r of state.rows) {
-      if ("Thread" in r) ids.push(threadCursorId(r.Thread.key))
-    }
+    for (const thread of draftListThreads(state)) ids.push(threadCursorId(thread.key))
     return ids
   }
   const ids: string[] = []
@@ -149,6 +147,7 @@ function listCursorIds(): string[] {
 
 function visibleThreads(): ThreadRow[] {
   if (state.searchQuery !== null) return state.searchHits.map((h) => h.row)
+  if (isDraftsScope(state)) return draftListThreads(state)
   const out: ThreadRow[] = []
   for (const r of state.rows) {
     if ("Thread" in r) out.push(r.Thread)

@@ -144,6 +144,18 @@ export function isDraftsScope(state: AppState): boolean {
   return box?.role === "drafts"
 }
 
+// DraftRows already includes provider drafts and their local continuations.
+export function draftListThreads(state: AppState): ThreadRow[] {
+  const represented = new Set(
+    state.draftRows.flatMap((d) =>
+      d.conversation ? [threadCursorId({ account: d.account, id: d.conversation })] : [],
+    ),
+  )
+  return state.rows.flatMap((r) =>
+    "Thread" in r && !represented.has(threadCursorId(r.Thread.key)) ? [r.Thread] : [],
+  )
+}
+
 export function renderList(
   state: AppState,
   actions: Actions,
@@ -295,7 +307,7 @@ export function renderList(
   } else if (isDraftsScope(state)) {
     const scopeAccount = state.dir?.boxes.find((b) => b.id === state.scope)?.account ?? ""
     const localDrafts = state.draftRows.filter((d) => !scopeAccount || d.account === scopeAccount)
-    const indexedThreads = state.rows.filter((r): r is { Thread: ThreadRow } => "Thread" in r)
+    const indexedThreads = draftListThreads(state)
     if (localDrafts.length === 0 && indexedThreads.length === 0) {
       tray.appendChild(
         el(
@@ -312,7 +324,7 @@ export function renderList(
       }
       if (indexedThreads.length > 0) {
         if (localDrafts.length > 0) scroll.appendChild(el("div", { class: "day-heading" }, "Synced drafts"))
-        for (const r of indexedThreads) scroll.appendChild(buildThreadRow(r.Thread, state, actions, activeKey))
+        for (const thread of indexedThreads) scroll.appendChild(buildThreadRow(thread, state, actions, activeKey))
       }
       tray.appendChild(scroll)
     }

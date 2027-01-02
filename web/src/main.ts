@@ -847,17 +847,18 @@ async function ensureMessageBody(key: ConvKey, messageId: string): Promise<void>
   if (hasHtml && !r.bodies.has(messageId) && !r.loadingBodies.has(messageId)) {
     r.loadingBodies.add(messageId)
     try {
-      const ans = await cmd<{ RichBody: RichBodyData }>({
+      const ans = await cmd<{ RichBody: RichBodyData | null }>({
         RichBody: { key, message: messageId },
       })
-      if (isSameReader(key) && state.reader && ans?.RichBody?.html) {
-        state.reader.bodies.set(messageId, ans.RichBody.html)
-        render(true)
+      if (state.reader === r && ans?.RichBody?.html) {
+        r.bodies.set(messageId, ans.RichBody.html)
       }
     } catch {
       // Fall back to plain text
     } finally {
-      state.reader?.loadingBodies.delete(messageId)
+      r.loadingBodies.delete(messageId)
+      // Repaint after clearing the marker, even when no rich body was returned.
+      if (state.reader === r && state.screen === "reader") render(true)
     }
   }
 }

@@ -493,6 +493,33 @@ async function loadDraftRows(): Promise<void> {
 
 let viewNeedsReload = false
 let viewNeedsQuietReload = false
+let replacingListEpoch = 0
+let queuedMoreEpoch = 0
+
+function beginListReplacement(epoch: number, quiet: boolean): void {
+  // A newer quiet refresh of the same list can replace the pending refresh;
+  // carry its click forward. Navigation/search changes start a new generation.
+  queuedMoreEpoch = quiet && queuedMoreEpoch === epoch - 1 ? epoch : 0
+  replacingListEpoch = epoch
+}
+
+function finishListReplacement(epoch: number, success: boolean): void {
+  if (replacingListEpoch !== epoch) return
+  replacingListEpoch = 0
+  if (queuedMoreEpoch !== epoch) return
+  queuedMoreEpoch = 0
+  if (epoch !== state.epoch) return
+  const cursor = state.searchQuery !== null ? state.searchNext : state.nextCursor
+  if (success && cursor) actions.loadMore()
+  else if (
+    state.screen === "list" ||
+    ((state.screen === "reader" || state.screen === "compose") && getSkin(state.prefs.layout).hasSplitPane)
+  ) {
+    // A queued footer is also visible beside a Classic composer. Without
+    // another page, redraw it now while preserving the editor's focus/caret.
+    render(true)
+  }
+}
 
 function resetSearchState(): void {
   state.searchQuery = null
@@ -507,7 +534,8 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
   const viewEpoch = more && state.view ? state.view.epoch : epoch
   if (more) state.loadingMore = true
   else {
-    state.loadingMore = false
+    beginListReplacement(epoch, quiet)
+    state.loadingMore = queuedMoreEpoch === epoch
     if (quiet) viewNeedsQuietReload = true
     else {
       viewNeedsReload = true
@@ -519,6 +547,7 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
 
   const tabParam = state.scope === "@inboxes" ? state.tab : null
   const after = more ? state.nextCursor : null
+  let replaced = false
 
   try {
     const [ans] = await Promise.all([
@@ -568,8 +597,10 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
     }
     state.loadingList = false
     state.loadingMore = false
-    const splitReader = state.screen === "reader" && getSkin(state.prefs.layout).hasSplitPane
-    if ((state.screen === "list" || splitReader) && state.searchQuery === null) {
+    replaced = true
+    const splitDetail = getSkin(state.prefs.layout).hasSplitPane &&
+      (state.screen === "reader" || (more && state.screen === "compose"))
+    if ((state.screen === "list" || splitDetail) && state.searchQuery === null) {
       render(preserveScroll || more)
     } else {
       updateTitle()
@@ -585,6 +616,8 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
       state.listError = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
       render()
     }
+  } finally {
+    if (!more) finishListReplacement(epoch, replaced)
   }
 }
 
@@ -597,6 +630,7 @@ async function loadSearch(
   const wasPendingOrFailed = state.loadingList || state.listError !== ""
   const wasLoadingMore = state.loadingMore
   const epoch = ++state.epoch
+  if (!more) beginListReplacement(epoch, quiet)
   if (more) state.loadingMore = true
   else if (!quiet) {
     state.loadingList = true
@@ -610,6 +644,7 @@ async function loadSearch(
     state.listError = ""
     render(more || preserveScroll)
   }
+  let replaced = false
 
   try {
     const ans = await cmd<{ SearchPage: SearchPageData }>({
@@ -629,6 +664,7 @@ async function loadSearch(
     state.listError = ""
     state.loadingList = false
     state.loadingMore = false
+    replaced = true
     if (quiet) {
       if (state.cursorKey && !listCursorIds().includes(state.cursorKey)) state.cursorKey = null
       const splitReader = state.screen === "reader" && getSkin(state.prefs.layout).hasSplitPane
@@ -650,6 +686,8 @@ async function loadSearch(
     }
     state.listError = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
     render(more || preserveScroll)
+  } finally {
+    if (!more) finishListReplacement(epoch, replaced)
   }
 }
 
@@ -1367,6 +1405,16 @@ const actions: Actions = {
 
   loadMore() {
     if (state.loadingMore) return
+    const cursor = state.searchQuery !== null ? state.searchNext : state.nextCursor
+    if (!cursor) return
+    // A replacement may carry a new revision or query cursor. Do not let a
+    // continuation invalidate it; run one queued click against the new page.
+    if (replacingListEpoch === state.epoch) {
+      queuedMoreEpoch = state.epoch
+      state.loadingMore = true
+      render(true)
+      return
+    }
     if (state.searchQuery !== null) {
       if (state.searchNext) void loadSearch(state.searchQuery, true)
     } else if (state.nextCursor) {

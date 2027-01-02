@@ -2107,6 +2107,8 @@ window.addEventListener("keydown", (ev) => {
   if (state.palette.kind !== "closed" || state.settingsOpen || state.foldersOpen) return
   if (state.screen === "compose" || isTypingTarget(ev.target)) return
   if (mod || ev.altKey) return
+  // Enter on a focused native control must activate it, not the list cursor.
+  if (key === "Enter" && ev.target instanceof HTMLElement && ev.target.closest("button, a[href]")) return
 
   const lower = key.toLowerCase()
 

@@ -2209,6 +2209,13 @@ window.addEventListener("keydown", (ev) => {
     }
     return
   }
+  // Save draft is an editor-wide shortcut, not just a text-field shortcut.
+  if (!ev.defaultPrevented && mod && !ev.altKey && !ev.shiftKey && key.toLowerCase() === "s" &&
+      state.screen === "compose" && state.compose && state.palette.kind === "closed" && !state.settingsOpen && !state.foldersOpen) {
+    ev.preventDefault()
+    if (!ev.repeat) void actions.saveCompose(false)
+    return
+  }
   if (!ev.defaultPrevented && !ev.repeat && mod && !ev.altKey && !ev.shiftKey && key === "Enter" && state.screen === "compose" && state.compose) {
     ev.preventDefault()
     const acct = state.dir?.accounts.find((a) => a.info.id === state.compose!.draft.account)

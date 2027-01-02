@@ -1,0 +1,163 @@
+name: Crypt web validation (Windows and macOS)
+on:
+  push:
+    branches: ['ci/web-classic-search-escape']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-cross-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-classic-search-escape
+  SOURCE_SHA: '18d0dd923f601bd674a779b031864742394fc2b8'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-classic-search-escape' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run reviewed DOM regression cases
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          node -p 'process.platform + " " + process.arch'
+          test_dir="$(node -e 'const fs=require("node:fs"),path=require("node:path"); process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"crypt-dom-")).split(path.sep).join("/"))')"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@21.0.4
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url'
+          import path from 'node:path'
+          import assert from 'node:assert/strict'
+          import { readFileSync, readdirSync } from 'node:fs'
+          const {Window}=await import(process.env.HAPPY_DOM_MODULE?pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href:'happy-dom')
+          const assets=path.resolve(process.env.CRYPT_WEB_DIST||'web/dist','assets')
+          const js=readFileSync(path.join(assets,readdirSync(assets).find(n=>/^app-.*\.js$/.test(n))),'utf8')
+          const tick=()=>new Promise(r=>setTimeout(r,0)),until=async(fn,msg)=>{for(let i=0;i<500;i++){if(fn())return;await tick()}throw Error(msg)}
+          const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve}}
+          const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'}
+          const thread=(id,subject)=>({key:{account:'a',id},facts:{account:'a',id,subject,date:0,category:'',team:false,unread:false,starred:false,attachment:false,invite:false,messages:1,sender:'Demo',preview:'Text',sender_address:'a@example.invalid',unread_count:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null})
+          const page={earlier:null,next:null,failure:null,failed:0,ready:1,key:{account:'a',id:'hit'},title:'Search conversation',revision:1,total:1,messages:[{text_cut:null,from_raw:'Demo <a@example.invalid>',text:'Text',from_me:false,content:'Loaded',impostor:null,header:{id:'msg',date:0,from:{name:'Demo',address:'a@example.invalid'},to:[],cc:[],preview:'Text',quoted:null,attachments:[],parts:[],mailboxes:[],mime:'text/plain',fetchable:false,text:'Text',clipped:false,unread:false,starred:false,images_allowed:false,images_guarded:false,automated:null,problem:null,arrived_at:null}}]}
+          const draft=(body='',rev=1)=>({server:'Local',other_version:null,quote:'',from:'a@example.invalid',id:'local-draft',account:'a',revision:rev,mode:'New',fields:{to:[],cc:[],bcc:[],subject:'Draft',body},thread:null,parent_id:null,refs:[],attachments:[]})
+          const scenarios=['reader-loaded-local-escape','reader-pending-local-escape','reader-global-escape','reader-click-clear','compose-local-escape','search-only-local-escape','search-only-global-escape','settings-overlay-local-escape','folders-overlay-local-escape','palette-overlay-local-escape','palette-input-escape']
+          let fails=0
+          for(const scenario of scenarios){
+           const w=new Window({url:'http://localhost/?ui=classic',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}})
+           const d=w.document;const q=x=>d.querySelector(x);const errors=[],calls=[];const gate=defer()
+           w.addEventListener('error',e=>errors.push(String(e.error||e.message)))
+           w.WebSocket=class extends w.EventTarget{close(){}}
+           const count={total:1,unread:0},directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count}
+           const response=answer=>new Response(JSON.stringify({answer}))
+           w.fetch=async(url,opt)=>{
+            if(url==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}))
+            assert.equal(url,'/api/command');const {command}=JSON.parse(opt.body);const type=typeof command==='string'?command:Object.keys(command)[0];calls.push(type)
+            if(type==='Directory')return response({Directory:directory})
+            if(type==='DraftRows')return response({DraftRows:[]})
+            if(type==='View')return response({View:{first_ordinal:0,first_conversation:0,revision:1,epoch:command.View.epoch,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:'Inbox',rows_total:1,count,rows:[{Thread:thread('inbox','Inbox conversation')}],next:null,tabs:[],active_tab:null}})
+            if(type==='SearchMail')return response({SearchPage:{revision:1,top:0,hits:[{row:thread('hit','Search conversation')}],total:1,more:false,next:null}})
+            if(type==='ReaderWithBodies'){if(scenario.includes('pending'))await gate.promise;return response({ReaderWithBodies:{page,bodies:[]}})}
+            if(type==='BeginDraft')return response({Draft:draft()})
+            if(type==='SaveDraft')return response({Draft:draft(command.SaveDraft.fields.body,command.SaveDraft.revision+1)})
+            if(type==='DiscardDraft')return response('Removed')
+            throw Error('Unexpected '+type)
+           }
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}))
+           const searchInput=()=>q('input[aria-label="Search mail"]'), compose=()=>q('.compose-textarea')
+           const reader=()=>q('button[aria-label="Close message"]'), subject=()=>q('.reader-subject')?.textContent
+           d.body.innerHTML='<div id="app"></div>'
+           try{
+            w.eval(js);await until(()=>q('.row-subject')?.textContent==='Inbox conversation','initial list missing')
+            key(w,'k',true);await until(()=>q('#palette-input'),'palette missing')
+            const input=q('#palette-input');input.value='unique needle';input.dispatchEvent(new w.Event('input',{bubbles:true}))
+            const choice=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent.startsWith('Search mail for'));assert(choice);choice.click()
+            await until(()=>searchInput()&&q('.row-subject')?.textContent==='Search conversation','search missing')
+            if(scenario.includes('overlay-local-escape')||scenario==='palette-input-escape'){
+             const field=searchInput();field.focus();assert.equal(d.activeElement,field)
+             let overlay
+             if(scenario.startsWith('settings')){key(field,',',true);overlay=()=>q('.settings-sheet');assert.equal(d.activeElement,field,'Settings should reproduce retained field focus')}
+             else if(scenario.startsWith('folders')){const toggle=q('button[aria-label="Mailboxes"]');assert(toggle);toggle.click();overlay=()=>q('.folders-pop');field.focus()}
+             else{key(field,'k',true);overlay=()=>q('#palette-input');await until(overlay,'palette overlay missing');await tick();if(scenario!=='palette-input-escape')field.focus()}
+             await until(overlay,'overlay missing')
+             const target=scenario==='palette-input-escape'?overlay():field
+             assert.equal(d.activeElement,target,'overlay focus fixture not established')
+             key(target,'Escape');await tick()
+             assert(!overlay(),'Escape should close the overlay first')
+             assert(searchInput(),'Escape should preserve the running search while closing an overlay')
+             assert.equal(q('.row-subject')?.textContent,'Search conversation','search results were replaced')
+             const after=searchInput();after.focus();key(after,'Escape');await tick()
+             assert(!searchInput(),'a second Escape should clear search')
+             assert.equal(q('.row-subject')?.textContent,'Inbox conversation')
+             assert.deepEqual(errors,[]);console.log('PASS',scenario,calls.join(' -> '));continue
+            }
+            if(scenario.startsWith('reader-')){
+             q('.mail-row').click();await until(reader,'reader missing')
+             if(scenario.includes('pending'))assert(d.body.textContent.includes('Loading conversation…'))
+             else await until(()=>subject()==='Search conversation','reader content missing')
+            }
+            if(scenario==='compose-local-escape'){
+             key(w,'c');await until(compose,'editor missing')
+             compose().value='Unsaved text';compose().dispatchEvent(new w.Event('input',{bubbles:true}))
+            }
+            if(scenario.includes('global'))key(w,'Escape')
+            else if(scenario==='reader-click-clear')q('button[aria-label="Clear search"]').click()
+            else{const field=searchInput();assert(field);field.focus();assert.equal(d.activeElement,field);key(field,'Escape')}
+            await tick();await tick()
+            if(scenario==='reader-global-escape'){assert(!reader(),'global Escape should close the reader');assert(searchInput(),'global reader Escape should leave search')}
+            else{
+             assert(!searchInput(),'search was not cleared')
+             assert.equal(q('.row-subject')?.textContent,'Inbox conversation')
+             if(scenario.startsWith('reader-')){
+              assert(reader(),'search Escape also closed the reader')
+              gate.resolve();await until(()=>subject()==='Search conversation','reader did not retain its content')
+             }
+             if(scenario==='compose-local-escape'){
+              assert(compose(),'search Escape also closed the draft editor')
+              assert.equal(compose().value,'Unsaved text')
+              assert(!calls.includes('SaveDraft'),'search Escape unexpectedly initiated a draft close/save')
+             }
+            }
+            assert.deepEqual(errors,[]);console.log('PASS',scenario,calls.join(' -> '))
+           }catch(e){fails++;console.log('FAIL',scenario,e.message,calls.join(' -> '),errors)}
+           finally{gate.resolve();await w.happyDOM.abort();await w.happyDOM.close()}
+          }
+          process.exitCode=fails?1:0
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$(node -p 'require("node:path").resolve("dist").split(require("node:path").sep).join("/")')"
+          node "$test_dir/repro.mjs"

@@ -1,0 +1,101 @@
+namespace post
+
+const CONTACT_PHONE_NOW: u64 = 1_800_000_000_000
+
+priv fn contact_phone_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    db
+}
+
+priv fn contact_phone_import(mut db: sqlite.Db, text: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    run(mut db, "{\"ImportVcard\":{\"vcard\":${std.json.encode(text)}}}", CONTACT_PHONE_NOW)?
+}
+
+test "vCard import keeps two different email contacts sharing a business phone" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_phone_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let cards = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:alice\r\nFN:Alice\r\nEMAIL:alice@example.invalid\r\nTEL:+1 555 0100\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nUID:bob\r\nFN:Bob\r\nEMAIL:bob@example.invalid\r\nTEL:+1-555-0100\r\nEND:VCARD\r\n"
+        let imported = contact_phone_import(mut db, cards)?
+        assert imported.contains("\"added\":2")
+        assert imported.contains("\"updated\":0")
+        let listed = run(mut db, "{\"ContactsList\":{}}", CONTACT_PHONE_NOW)?
+        assert listed.contains("alice@example.invalid")
+        assert listed.contains("bob@example.invalid")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 2
+        let repeated = contact_phone_import(mut db, cards)?
+        assert repeated.contains("\"added\":0")
+        assert repeated.contains("\"updated\":2")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 2
+    }
+}
+
+test "contact save keeps separate email identities with the same phone" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_phone_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = run(mut db, "{\"SaveContact\":{\"name\":\"Alice\",\"email\":\"alice@example.invalid\",\"phone\":\"1234\"}}", CONTACT_PHONE_NOW)?
+        let second = run(mut db, "{\"SaveContact\":{\"name\":\"Bob\",\"email\":\"bob@example.invalid\",\"phone\":\"1234\"}}", CONTACT_PHONE_NOW)?
+        assert second.contains("\"updated\":false")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 2
+    }
+}
+
+test "contact import enriches an unambiguous telephone-only record and keeps same-email dedup" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_phone_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = run(mut db, "{\"SaveContact\":{\"name\":\"Alice\",\"phone\":\"1234\"}}", CONTACT_PHONE_NOW)?
+        let imported = contact_phone_import(mut db, "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Alice Updated\r\nEMAIL:alice@example.invalid\r\nTEL:1234\r\nEND:VCARD\r\n")?
+        assert imported.contains("\"updated\":1")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 1
+        let repeated = run(mut db, "{\"SaveContact\":{\"name\":\"Alice Again\",\"email\":\"alice@example.invalid\"}}", CONTACT_PHONE_NOW)?
+        assert repeated.contains("\"updated\":true")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 1
+    }
+}
+
+test "phone-only update never arbitrarily selects one of several different contacts" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_phone_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        // Create the two identities before their phone numbers are attached explicitly.
+        let a = run(mut db, "{\"SaveContact\":{\"name\":\"Alice\",\"email\":\"alice@example.invalid\"}}", CONTACT_PHONE_NOW)?
+        let b = run(mut db, "{\"SaveContact\":{\"name\":\"Bob\",\"email\":\"bob@example.invalid\"}}", CONTACT_PHONE_NOW)?
+        let ai = as_text(field(field(field(std.json.decode_value_bytes(a, 32)?, "ok"), "ContactSaved"), "id"))?
+        let bi = as_text(field(field(field(std.json.decode_value_bytes(b, 32)?, "ok"), "ContactSaved"), "id"))?
+        let _ = run(mut db, "{\"SaveContact\":{\"id\":${std.json.encode(ai)},\"name\":\"Alice\",\"email\":\"alice@example.invalid\",\"phone\":\"1234\"}}", CONTACT_PHONE_NOW)?
+        let _ = run(mut db, "{\"SaveContact\":{\"id\":${std.json.encode(bi)},\"name\":\"Bob\",\"email\":\"bob@example.invalid\",\"phone\":\"1234\"}}", CONTACT_PHONE_NOW)?
+        let added = run(mut db, "{\"SaveContact\":{\"name\":\"Reception\",\"phone\":\"1234\"}}", CONTACT_PHONE_NOW)?
+        assert added.contains("\"updated\":false")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 3
+        assert get_int(mut db, "SELECT count(*) FROM contacts WHERE name='Reception' AND email=''", [])? == 1
+    }
+}
+
+test "same-source explicit vCard UID still updates a changed email address" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_phone_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let old = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:stable\r\nFN:Alice\r\nEMAIL:old@example.invalid\r\nTEL:1234\r\nEND:VCARD\r\n"
+        let replacement = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:stable\r\nFN:Alice\r\nEMAIL:new@example.invalid\r\nTEL:1234\r\nEND:VCARD\r\n"
+        assert contact_phone_import(mut db, old)?.contains("\"added\":1")
+        assert contact_phone_import(mut db, replacement)?.contains("\"updated\":1")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 1
+        assert run(mut db, "{\"ContactsList\":{}}", CONTACT_PHONE_NOW)?.contains("new@example.invalid")
+    }
+}
+
+test "phone fallback cannot collapse distinct explicit vCard UIDs from one source" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_phone_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let cards = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:alice\r\nFN:Alice\r\nTEL:1234\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nUID:bob\r\nFN:Bob\r\nTEL:1234\r\nEND:VCARD\r\n"
+        assert contact_phone_import(mut db, cards)?.contains("\"added\":2")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 2
+        assert contact_phone_import(mut db, cards)?.contains("\"updated\":2")
+        assert get_int(mut db, "SELECT count(*) FROM contacts", [])? == 2
+    }
+}

@@ -137,8 +137,13 @@ pub fn ct_upsert_row(mut db: sqlite.Db, explicit_id: str, name: str, email: str,
         }
     }
     if match_id.len() == 0 && phone_norm.len() > 0 {
-        if find_text(mut db, "SELECT id FROM contacts WHERE phone_norm=?1 LIMIT 1",
-            [.Text(phone_norm.clone())])? is .Some(found) {
+        // A shared phone number is not a unique identity. Only use an unambiguous
+        // phone match when it does not contradict a known email or explicit source UID.
+        if find_text(mut db, "SELECT id FROM contacts WHERE phone_norm=?1
+            AND (?2='' OR email='' OR email=?2)
+            AND (?3='' OR source<>?4 OR uid='' OR uid=id OR uid=?3)
+            AND (SELECT count(*) FROM contacts WHERE phone_norm=?1)=1 LIMIT 1",
+            [.Text(phone_norm.clone()), .Text(clean_email.clone()), .Text(clean_uid.clone()), .Text(clean_source.clone())])? is .Some(found) {
             match_id = found
         }
     }

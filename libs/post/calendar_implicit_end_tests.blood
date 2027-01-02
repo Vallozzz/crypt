@@ -1,0 +1,53 @@
+namespace post
+
+test "Agenda keeps an implicit one-day all-day event visible through its day" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let now: u64 = 1_800_000_000_000
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", now)?
+        let ics = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:holiday@example.invalid\r\nDTSTAMP:20261001T000000Z\r\nDTSTART;VALUE=DATE:20261002\r\nSUMMARY:All-day holiday\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let event = in_Mail {
+            account: "a", id: "m1", thread: "t1", sender: "Sender", address: "sender@example.invalid",
+            recipients: "you@example.invalid", cc: "", subject: "Calendar", date: now.to_i64(),
+            text: "Holiday", html: "", unread: false, starred: false, mailbox: "inbox",
+            files: [in_File { name: "invite.ics", mime: "text/calendar", data: ics.to_vec() }],
+        }
+        assert in_store(mut db, event, now, false)?
+        let midnight = cal_secs(cal_Civil { y: 2026, mo: 10, d: 2 }) * 1000
+        let noon = cal_resolve_wall(mut db, midnight + 43_200_000)?
+        let next = cal_resolve_wall(mut db, midnight + 86_400_000)?
+        let query = "{\"Agenda\":{\"accounts\":[\"a\"],\"start_ms\":${noon},\"end_ms\":${next}}}"
+        let result = run(mut db, query, now)?
+        assert result.contains("All-day holiday")
+        assert result.contains("\"end_ms\":${next}")
+        let following = "{\"Agenda\":{\"accounts\":[\"a\"],\"start_ms\":${next},\"end_ms\":${next + 43_200_000}}}"
+        assert !run(mut db, following, now)?.contains("All-day holiday")
+    }
+}
+
+test "Calendar leaves implicit timed event without an end and honors explicit date end" {
+    let timed = cal_parse(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:t@example.invalid\r\nDTSTAMP:20261001T000000Z\r\nDTSTART:20261002T100000Z\r\nSUMMARY:Timed\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    assert timed.len() == 1 && timed[0].end is .None
+    let dated = cal_parse(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:d@example.invalid\r\nDTSTAMP:20261001T000000Z\r\nDTSTART;VALUE=DATE:20261002\r\nDTEND;VALUE=DATE:20261004\r\nSUMMARY:Multi-day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    assert dated.len() == 1
+    let .Some(end) = dated[0].end else { assert false; return }
+    assert end.utc_ms == cal_secs(cal_Civil { y: 2026, mo: 10, d: 4 }) * 1000
+}
+
+test "Agenda implicit day does not invalidate standing RSVP markers" {
+    let original = cal_parse(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:holiday@example.invalid\r\nDTSTAMP:20261001T000000Z\r\nSEQUENCE:1\r\nDTSTART;VALUE=DATE:20261002\r\nSUMMARY:Holiday\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    let same_day = cal_parse(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:holiday@example.invalid\r\nDTSTAMP:20261001T000000Z\r\nSEQUENCE:2\r\nDTSTART;VALUE=DATE:20261002\r\nSUMMARY:Holiday (updated)\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    let moved = cal_parse(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:holiday@example.invalid\r\nDTSTAMP:20261001T000000Z\r\nSEQUENCE:2\r\nDTSTART;VALUE=DATE:20261003\r\nSUMMARY:Holiday (updated)\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    assert original.len() == 1 && same_day.len() == 1 && moved.len() == 1
+    let old_stamp = cal_secs(cal_Civil { y: 2026, mo: 10, d: 2 }) * 1000
+    // Persisted reply markers from pre-fix profiles contained x for an absent DTEND/DURATION.
+    let place = cs_place("")
+    let old_id = "rsvp.accepted.1.${old_stamp}.x.${place}"
+    let .Some(marker) = cs_marker(old_id) else { assert false; return }
+    assert cs_file_id(original[0], .Accepted) == old_id
+    assert cs_changed(same_day[0], marker).len() == 0
+    let changed = cs_changed(moved[0], marker)
+    assert changed.len() == 1 && changed[0] == "time"
+}

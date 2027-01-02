@@ -195,6 +195,9 @@ pub struct cal_Invitation {
     start: Option<cal_When>
     /// DTEND, or DTSTART + DURATION; None when the file gives neither, or there is no start.
     end: Option<cal_When>
+    /// A DATE start without DTEND or DURATION lasts one calendar day in Agenda.
+    /// Keep the explicit end absent for persisted RSVP markers and reply construction.
+    implicit_day: bool = false
     all_day: bool
     organizer: Option<cal_Person>
     /// At most 500.

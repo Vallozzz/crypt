@@ -202,6 +202,7 @@ priv fn ce_invitation(ev: ce_Event, cm: ce_CalMethod, mut zones: cal_Zones) -> O
     let start: Option<cal_When> = .None
     let start_civil: Option<cal_Civil> = .None
     let end: Option<cal_When> = .None
+    let implicit_day = false
     if parsed is .Some(st) {
         start = .Some(st.at.clone())
         start_civil = .Some(st.civil)
@@ -211,6 +212,9 @@ priv fn ce_invitation(ev: ce_Event, cm: ce_CalMethod, mut zones: cal_Zones) -> O
             }
         } else if ce_first(ev.props, "DURATION") is .Some(dur) {
             end = cal_plus(mut zones, st.clone(), dur.value)
+        } else if cal_date_only(st.at) {
+            // RFC 5545: a DATE DTSTART without DTEND or DURATION lasts one day.
+            implicit_day = true
         }
     }
     let recurrence_id: Option<cal_When> = if ce_first(ev.props, "RECURRENCE-ID") is .Some(rp) {
@@ -326,6 +330,7 @@ priv fn ce_invitation(ev: ce_Event, cm: ce_CalMethod, mut zones: cal_Zones) -> O
         description,
         start,
         end,
+        implicit_day,
         all_day,
         organizer,
         attendees,

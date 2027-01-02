@@ -248,7 +248,7 @@ export function sanitizeHtml(html: string, opts: SanitizeOptions = {}): Sanitize
   return { fragment: out, blockedImages, remoteImagesShown, trackersRemoved }
 }
 
-const URL_RE = /\b(https?:\/\/[^\s<>"')\]]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g
+const URL_RE = /\b(https?:\/\/[^\s<>"'\]]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g
 
 const MAX_QUOTE_DEPTH = 16
 
@@ -305,12 +305,26 @@ function appendLinkified(parent: Node, line: string): void {
   let m: RegExpExecArray | null
   while ((m = URL_RE.exec(line)) !== null) {
     if (m.index > last) parent.appendChild(document.createTextNode(line.slice(last, m.index)))
-    let raw = m[0]
-    let trail = ""
-    while (/[.,;:!?)]$/.test(raw) && (raw.endsWith(")") ? !raw.includes("(") : true)) {
-      trail = raw.slice(-1) + trail
-      raw = raw.slice(0, -1)
+    const token = m[0]
+    let depth = 0
+    let boundary = token.length
+    for (let i = 0; i < token.length; i++) {
+      if (token[i] === "(") depth++
+      else if (token[i] === ")") {
+        if (depth === 0) {
+          // A closing prose delimiter ends the URL. Resume matching after
+          // this boundary so adjacent text or another link is not swallowed.
+          boundary = i
+          URL_RE.lastIndex = m.index + boundary
+          break
+        }
+        depth--
+      }
     }
+    let end = boundary
+    while (end > 0 && /[.,;:!?]/.test(token[end - 1])) end--
+    const raw = token.slice(0, end)
+    const trail = token.slice(end, boundary)
     const isMail = !/^https?:\/\//i.test(raw)
     const a = document.createElement("a")
     a.href = isMail ? `mailto:${raw}` : raw
@@ -321,7 +335,7 @@ function appendLinkified(parent: Node, line: string): void {
     }
     parent.appendChild(a)
     if (trail) parent.appendChild(document.createTextNode(trail))
-    last = m.index + m[0].length
+    last = m.index + boundary
   }
   if (last < line.length) parent.appendChild(document.createTextNode(line.slice(last)))
 }

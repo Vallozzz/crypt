@@ -288,6 +288,10 @@ function updateTitle(): void {
 }
 
 function renderOverlay(): void {
+  const previousSettings = overlaySlot.querySelector<HTMLElement>(".settings-sheet")
+  const active = document.activeElement
+  const settingsFocus =
+    active instanceof HTMLElement && previousSettings?.contains(active) ? active.dataset.settingsFocus : undefined
   const prevSettingsScroll =
     state.palette.kind === "closed" && state.settingsOpen
       ? (overlaySlot.querySelector<HTMLElement>(".settings-body")?.scrollTop ?? 0)
@@ -300,6 +304,17 @@ function renderOverlay(): void {
     if (prevSettingsScroll > 0) {
       const body = overlaySlot.querySelector<HTMLElement>(".settings-body")
       if (body) body.scrollTop = prevSettingsScroll
+    }
+    if (settingsFocus !== undefined) {
+      const controls = overlaySlot.querySelectorAll<HTMLButtonElement>(".settings-sheet button[data-settings-focus]")
+      const replacement = Array.from(controls).find(
+        (button) => button.dataset.settingsFocus === settingsFocus && !button.disabled,
+      )
+      // A reset or retry control may have disappeared or become disabled.
+      // The close button is always available, rather than losing keyboard focus.
+      const fallback = overlaySlot.querySelector<HTMLButtonElement>('.settings-sheet button[data-settings-focus="close"]')
+      const target = replacement ?? fallback
+      target?.focus({ preventScroll: true })
     }
   } else if (state.foldersOpen) {
     overlaySlot.appendChild(renderFolders(state, actions))

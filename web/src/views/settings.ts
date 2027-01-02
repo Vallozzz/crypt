@@ -33,6 +33,7 @@ function segmented<T extends string | number>(
           type: "button",
           role: "radio",
           "aria-checked": opt.id === current ? "true" : "false",
+          "data-settings-focus": `radio:${label}:${opt.id}`,
           onClick: () => onPick(opt.id),
         },
         opt.name,
@@ -59,6 +60,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
         title: a.name,
         "aria-label": a.name,
         "aria-checked": active ? "true" : "false",
+        "data-settings-focus": `accent:${a.id}`,
         style: `background-color: ${hex}`,
         onClick: () => actions.setAccent(a.id),
       })
@@ -114,6 +116,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
                     class: "key-btn is-sm",
                     type: "button",
                     disabled: state.checking,
+                    "data-settings-focus": `retry:${acct.info.id}`,
                     onClick: () => actions.checkNow(acct.info.id),
                   },
                   state.checking ? "Checking…" : "Retry",
@@ -125,6 +128,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
                   {
                     class: "key-btn is-sm",
                     type: "button",
+                    "data-settings-focus": `default-sender:${acct.info.id}`,
                     onClick: () => {
                       actions.closeSettings()
                       actions.openPalette({ kind: "fromDefault", account: acct.info.id })
@@ -139,6 +143,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
                   {
                     class: "key-btn is-sm",
                     type: "button",
+                    "data-settings-focus": `aliases:${acct.info.id}`,
                     onClick: () => {
                       actions.closeSettings()
                       actions.openPalette({ kind: "aliases", account: acct.info.id })
@@ -208,7 +213,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
           { class: "settings-reset" },
           el(
             "button",
-            { class: "key-btn is-sm", type: "button", onClick: () => actions.resetPrefs() },
+            { class: "key-btn is-sm", type: "button", "data-settings-focus": "reset", onClick: () => actions.resetPrefs() },
             "Reset appearance",
           ),
         )
@@ -251,6 +256,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
         {
           class: "key-btn is-sm is-danger",
           type: "button",
+          "data-settings-focus": "sign-out",
           onClick: () => {
             actions.closeSettings()
             void actions.logout()
@@ -271,7 +277,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
       el("h2", { class: "settings-title" }, "Settings"),
       el(
         "button",
-        { type: "button", title: "Close", "aria-label": "Close", onClick: () => actions.closeSettings() },
+        { type: "button", title: "Close", "aria-label": "Close", "data-settings-focus": "close", onClick: () => actions.closeSettings() },
         keycaps(["Esc"]),
       ),
     ),

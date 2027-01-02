@@ -1,0 +1,149 @@
+name: Crypt web validation (Windows and macOS)
+on:
+  push:
+    branches: ['ci/web-alias-palette']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-cross-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-alias-palette
+  SOURCE_SHA: '3cb488425de3d133907b0f196f8c1a5d5a45da4b'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-alias-palette' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run reviewed DOM regression cases
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          node -p 'process.platform + " " + process.arch'
+          test_dir="$(node -e 'const fs=require("node:fs"),path=require("node:path"); process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"crypt-dom-")).split(path.sep).join("/"))')"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@21.0.4
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url';
+          import path from 'node:path';
+          import assert from 'node:assert/strict';
+          import { readFileSync, readdirSync } from 'node:fs';
+          const { Window } = await import(process.env.HAPPY_DOM_MODULE ? pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href : 'happy-dom');
+          const assets = path.resolve(process.env.CRYPT_WEB_DIST, 'assets');
+          const bundle = path.join(assets,readdirSync(assets).find(n=>/^app-.*\.js$/.test(n)));
+          const js=readFileSync(bundle,'utf8');
+          const tick=()=>new Promise(r=>setTimeout(r,0));
+          const until=async(fn,msg)=>{for(let i=0;i<200;i++){if(fn())return;await tick()}throw Error(msg)};
+          function account(id,name){return {info:{id,name,kind:'imap',owner:'local',address:`${id}@example.invalid`},identities:[{address:`${id}@example.invalid`,name,default:true,verified:true}],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'}};
+          const cases=['same-untouched','same-new-query','same-edited-back-to-original','global-reopened','same-account-reopened','other-account-reopened','fault-preserves-interaction','remove-normal','remove-reopened-global','from-default-refresh','account-chooser-refresh'];
+          let failures=0;
+          for(const scenario of cases){
+           const count={total:0,unread:0};
+           const accounts=[account('a','Demo A'),account('b','Demo B')];
+           const removing=scenario.startsWith('remove-');
+           if(removing)accounts[0].sender_aliases.push({pattern:'first@example.invalid',name:''});
+           if(scenario==='from-default-refresh')accounts[0].sender_aliases.push({pattern:'*@old.example.invalid',name:''});
+           const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts,boxes:[],unified:[],inbox:count,starred:count};
+           const view={first_ordinal:0,first_conversation:0,revision:1,epoch:1,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:'Inbox',rows_total:0,count,rows:[],next:null,tabs:[],active_tab:null};
+           const w=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}});
+           const d=w.document;d.body.innerHTML='<div id="app"></div>';
+           const calls=[],caught=[],mutations=[];
+           let release; const gate=new Promise(r=>{release=r});
+           w.addEventListener('error',e=>caught.push(String(e.error||e.message)));
+           w.WebSocket=class extends w.EventTarget{close(){}};
+           w.fetch=async(url,options)=>{
+            if(url==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}));
+            assert.equal(url,'/api/command');const {command}=JSON.parse(options.body),key=typeof command==='string'?command:Object.keys(command)[0];calls.push(key);
+            let answer;
+            if(key==='Directory')answer={Directory:structuredClone(directory)};
+            else if(key==='View')answer={View:{...view,epoch:command.View.epoch}};
+            else if(key==='DraftRows')answer={DraftRows:[]};
+            else if(key==='AddSenderAlias'){
+             mutations.push(command.AddSenderAlias);await gate;
+             if(scenario==='fault-preserves-interaction')return new Response(JSON.stringify({fault:'Invalid'}));
+             const a=accounts.find(a=>a.info.id===command.AddSenderAlias.account);assert(a);a.sender_aliases.push({pattern:command.AddSenderAlias.pattern,name:''});directory.revision++;
+             answer='Configured';
+            }else if(key==='RemoveSenderAlias'){
+             mutations.push(command.RemoveSenderAlias);await gate;
+             const a=accounts.find(a=>a.info.id===command.RemoveSenderAlias.account);assert(a);a.sender_aliases=a.sender_aliases.filter(x=>x.pattern!==command.RemoveSenderAlias.pattern);directory.revision++;
+             answer='Configured';
+            }else throw Error('Unexpected '+key);
+            return new Response(JSON.stringify({answer}));
+           };
+           const q=s=>d.querySelector(s), input=()=>q('#palette-input'), rows=()=>[...d.querySelectorAll('.palette-row')], finder=t=>rows().find(x=>x.querySelector('.palette-row-title')?.textContent===t);
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}));
+           const enter=(value)=>{const i=input();assert(i);i.value=value;i.dispatchEvent(new w.Event('input',{bubbles:true}));};
+           const openAccount=async(id)=>{key(w,',',true);await until(()=>q('.settings-sheet'),'settings missing');let card=[...d.querySelectorAll('.account-card')].find(x=>x.textContent.includes(id==='a'?'Demo A':'Demo B'));assert(card);const btn=[...card.querySelectorAll('.account-actions button')].find(x=>x.textContent.startsWith('Sender aliases'));assert(btn);btn.click();await until(()=>input()?.placeholder.includes(`${id}@example.invalid`),'alias palette missing');};
+           const closePalette=()=>{key(input(),'Escape');assert(!input(),'palette should close');};
+           try {
+            w.eval(js);await until(()=>q('.mail-bar-compose')&&calls.includes('Directory'),'shell missing');await tick();
+            await openAccount('a');
+            if(removing){assert(finder('first@example.invalid'));finder('first@example.invalid').click();}
+            else{enter('first@example.invalid');assert(finder('Add first@example.invalid'));finder('Add first@example.invalid').click();}
+            await until(()=>mutations.length===1,'add request missing');
+            assert.deepEqual(mutations,[removing?{account:'a',pattern:'first@example.invalid'}:{account:'a',pattern:'first@example.invalid',name:''}]);
+            let want='', focusRow=null;
+            if(scenario==='same-new-query'||scenario==='fault-preserves-interaction'){want='second@example.invalid';enter(want);}
+            else if(scenario==='same-edited-back-to-original'){enter('second@example.invalid');want='first@example.invalid';enter(want);}
+            else if(scenario==='global-reopened'){closePalette();key(w,'k',true);await until(input,'global palette missing');want='Settings';enter(want);}
+            else if(scenario==='same-account-reopened'){closePalette();await openAccount('a');want='first@example.invalid';enter(want);}
+            else if(scenario==='other-account-reopened'){closePalette();await openAccount('b');want='second@example.invalid';enter(want);}
+            else if(scenario==='remove-reopened-global'){closePalette();key(w,'k',true);await until(input,'global palette missing');want='Settings';enter(want);focusRow=finder('Settings');assert(focusRow);focusRow.focus();}
+            else if(scenario==='from-default-refresh'){closePalette();key(w,',',true);await until(()=>q('.settings-sheet'),'settings missing');const card=[...d.querySelectorAll('.account-card')].find(x=>x.textContent.includes('Demo A'));assert(card);const btn=[...card.querySelectorAll('.account-actions button')].find(x=>x.textContent==='Default sender');assert(btn);btn.click();await until(()=>input()?.placeholder.startsWith('Default sender'),'default sender missing');want='first@example.invalid';enter(want);assert(!finder('Use first@example.invalid'));}
+            else if(scenario==='account-chooser-refresh'){closePalette();key(w,'k',true);await until(input,'global palette missing');enter('Sender aliases');assert(finder('Sender aliases'));finder('Sender aliases').click();await until(()=>input()?.placeholder.includes('Choose account'),'chooser missing');want='Demo A';enter(want);assert(!finder('Demo A')?.textContent.includes('1 alias'));}
+            release();await until(()=>q('#toast-slot')?.textContent,'result notification missing');await tick();
+            assert.equal(input()?.value,want,'completion overwrote current query');
+            if(scenario==='same-new-query'||scenario==='other-account-reopened'||scenario==='fault-preserves-interaction')assert(finder('Add second@example.invalid'),'new alias suggestion disappeared');
+            if(scenario==='global-reopened')assert(finder('Settings'),'global query results lost');
+            if(scenario==='same-untouched'||scenario==='same-account-reopened'||scenario==='same-edited-back-to-original')assert(finder('first@example.invalid'),'saved alias missing');
+            if(removing||scenario==='fault-preserves-interaction')assert.equal(accounts[0].sender_aliases.length,0);else assert(accounts[0].sender_aliases.some(x=>x.pattern==='first@example.invalid'),'alias change missing');
+            if(scenario==='remove-normal')assert(!finder('first@example.invalid'),'removed alias still shown');
+            if(scenario==='remove-reopened-global'){assert(finder('Settings')===focusRow,'unrelated global rows replaced');assert(d.activeElement===focusRow,'focus moved to a removed row');}
+            if(scenario==='from-default-refresh')assert(finder('Use first@example.invalid'),'related From picker not updated');
+            if(scenario==='account-chooser-refresh')assert(finder('Demo A')?.textContent.includes('1 alias'),'related account chooser not updated');
+            assert.deepEqual(caught,[]);console.log('PASS',scenario,calls.join(' -> '));
+           }catch(e){failures++;console.log('FAIL',scenario,e.message,calls.join(' -> '),'errors:',caught);}finally{release();await tick();await w.happyDOM.abort();await w.happyDOM.close();}
+          }
+          console.log(`${cases.length-failures}/${cases.length} passed`);process.exitCode=failures?1:0;
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$(node -p 'require("node:path").resolve("dist").split(require("node:path").sep).join("/")')"
+          node "$test_dir/repro.mjs"

@@ -1778,9 +1778,9 @@ const actions: Actions = {
   async sendCompose() {
     const c = state.compose
     if (!c || c.sending) return
-    const toList = parseRecipientInput(c.toText)
-    if (toList.length === 0) {
-      c.error = "Add at least one recipient in To."
+    const hasRecipient = [c.toText, c.ccText, c.bccText].some((text) => parseRecipientInput(text).length > 0)
+    if (!hasRecipient) {
+      c.error = "Add at least one recipient."
       render()
       return
     }

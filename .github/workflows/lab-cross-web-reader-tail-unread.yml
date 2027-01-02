@@ -1,0 +1,101 @@
+name: Crypt web validation (Windows and macOS)
+on:
+  push:
+    branches: ['ci/web-reader-tail-unread']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-cross-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-reader-tail-unread
+  SOURCE_SHA: '6855635cb97c0db150d8800937243c22bcc79ab2'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-reader-tail-unread' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run reviewed DOM regression cases
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          node -p 'process.platform + " " + process.arch'
+          test_dir="$(node -e 'const fs=require("node:fs"),path=require("node:path"); process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"crypt-dom-")).split(path.sep).join("/"))')"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@21.0.4
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url';
+          import path from 'node:path';
+          import assert from 'node:assert/strict';
+          import { readFileSync,readdirSync } from 'node:fs';
+          const { Window }=await import(process.env.HAPPY_DOM_MODULE?pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href:'happy-dom');
+          const assets=path.resolve(process.env.CRYPT_WEB_DIST||'web/dist','assets');
+          const js=readFileSync(process.env.CRYPT_BUNDLE||path.join(assets,readdirSync(assets).find(n=>/^app-.*\.js$/.test(n))),'utf8');
+          const tick=()=>new Promise(r=>setTimeout(r,0));
+          const until=async(fn,msg)=>{for(let i=0;i<200;i++){if(fn())return;await tick()}throw Error(msg)};
+          const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'};
+          const conv={account:'a',id:'thread'};
+          const msg=(i,unread)=>({text_cut:null,from_raw:'Demo',text:'Here',from_me:false,content:'Loaded',impostor:null,header:{id:'m'+i,date:1700000000000+i,from:{name:'Demo',address:'a@example.invalid'},to:[],cc:[],preview:'Preview '+i,quoted:null,attachments:[],parts:[],mailboxes:[],mime:'text/plain',fetchable:true,text:'Body '+i,clipped:false,unread,starred:false,images_allowed:false,images_guarded:false,automated:null,problem:null,arrived_at:null}});
+          let failures=0;
+          for(const scenario of ['long-old-unread','long-middle-unread','long-tail-unread','short-unread','long-read','short-read']){
+           const n=scenario.startsWith('long')?300:3;
+           const unreadIndex={'long-old-unread':100,'long-middle-unread':225,'long-tail-unread':299,'short-unread':2}[scenario]??0;
+           const unread=unreadIndex!==0; const count={total:1,unread:unread?1:0};
+           const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:{total:0,unread:0}};
+           const row={key:conv,facts:{account:'a',id:'thread',subject:'Synthetic thread',date:0,category:'',team:false,unread,starred:false,attachment:false,invite:false,messages:n,sender:'Demo',preview:'preview',sender_address:'a@example.invalid',unread_count:unread?1:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null};
+           const view={first_ordinal:0,first_conversation:0,revision:1,epoch:1,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:'Inbox',rows_total:1,count,rows:[{Thread:row}],next:null,tabs:[],active_tab:null};
+           const messages=Array.from({length:n},(_,i)=>msg(i+1,i+1===unreadIndex));
+           const page=(ms,next,earlier)=>({earlier,next,failure:null,failed:0,ready:n,key:conv,title:'Synthetic thread',revision:1,total:n,messages:ms});
+           const window=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}});
+           const calls=[], caught=[], submitted=[];window.addEventListener('error',e=>caught.push(String(e.error||e.message)));
+           window.WebSocket=class extends window.EventTarget{close(){}};
+           window.fetch=async(url,options)=>{if(url==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}));assert.equal(url,'/api/command');const {command}=JSON.parse(options.body);const key=typeof command==='string'?command:Object.keys(command)[0];calls.push(key);let answer;switch(key){case 'Directory':answer={Directory:directory};break;case 'View':answer={View:view};break;case 'DraftRows':answer={DraftRows:[]};break;case 'ReaderWithBodies':answer={ReaderWithBodies:{page:page(messages.slice(0,200),n>200?'m200':null,null),bodies:[]}};break;case 'ReaderTail':answer={Reader:page(messages.slice(-50),null,`m${n-49}`)};break;case 'SubmitMail':submitted.push(command.SubmitMail);answer={Action:1};break;default:throw Error('Unexpected '+key);}return new Response(JSON.stringify({answer}));};
+           const d=window.document;d.body.innerHTML='<div id="app"></div>';const q=s=>d.querySelector(s);
+           try{window.eval(js);await until(()=>q('.mail-row'),'list missing');assert.equal(q('.mail-row').classList.contains('is-unread'),unread);q('.mail-row').click();await until(()=>q('.reader-col'),'reader missing');assert(q('.reader-col').textContent.includes('Body '+n),'latest message missing');await tick();await tick();
+            if(unread){assert.equal(submitted.length,1,'opening unread conversation failed to mark it read');assert.deepEqual(submitted[0],{key:conv,scope:'@inboxes',revision:1,action:{Read:true},opened:true});}else assert.deepEqual(submitted,[],'read conversation unexpectedly submitted mark-read');
+            window.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await until(()=>q('.mail-row'),'list did not return');assert(!q('.mail-row').classList.contains('is-unread'),'list unread state unchanged after opening');assert.deepEqual(caught,[]);console.log('PASS',scenario,calls.join(' -> '));
+           }catch(e){failures++;console.log('FAIL',scenario,e.message,calls.join(' -> '),'errors:',caught);}finally{await tick();await window.happyDOM.abort();await window.happyDOM.close();}
+          }
+          process.exitCode=failures?1:0;
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$(node -p 'require("node:path").resolve("dist").split(require("node:path").sep).join("/")')"
+          node "$test_dir/repro.mjs"

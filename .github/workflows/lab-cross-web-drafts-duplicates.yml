@@ -1,0 +1,124 @@
+name: Crypt web validation (Windows and macOS)
+on:
+  push:
+    branches: ['ci/web-drafts-duplicates']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-cross-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-drafts-duplicates
+  SOURCE_SHA: '439a5b4d6dd13c45b61fc8f412047787fc53e2ab'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-drafts-duplicates' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run reviewed DOM regression cases
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          node -p 'process.platform + " " + process.arch'
+          test_dir="$(node -e 'const fs=require("node:fs"),path=require("node:path"); process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"crypt-dom-")).split(path.sep).join("/"))')"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@21.0.4
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url'
+          import path from 'node:path'
+          import assert from 'node:assert/strict'
+          import { readFileSync, readdirSync } from 'node:fs'
+          const { Window } = await import(process.env.HAPPY_DOM_MODULE ? pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href : 'happy-dom')
+          const assets=path.resolve(process.env.CRYPT_WEB_DIST||'web/dist','assets')
+          const js=readFileSync(process.env.CRYPT_BUNDLE||path.join(assets,readdirSync(assets).find(n=>/^app-.*\.js$/.test(n))),'utf8')
+          const tick=()=>new Promise(r=>setTimeout(r,0))
+          const until=async(fn,msg)=>{for(let i=0;i<500;i++){if(fn())return;await tick()}throw Error(msg)}
+          const acct=id=>({info:{id,name:id,kind:'IMAP',owner:'local',address:id+'@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'})
+          const count={total:0,unread:0}
+          const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct('a'),acct('b')],boxes:[],unified:[],inbox:count,starred:count}
+          const thread=(account,id,subject)=>({Thread:{key:{account,id},facts:{account,id,subject,date:0,category:'',team:false,unread:false,starred:false,attachment:false,invite:false,messages:1,sender:'Demo',preview:'',sender_address:account+'@example.invalid',unread_count:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null}})
+          const draft=(account,id,conversation,subject,local)=>({on_server:local,account,id,local,revision:local?4:0,conversation,to:['recipient@example.invalid'],subject,preview:'Draft text',date:1})
+          const scenarios=[
+           {name:'provider',drafts:[draft('a','provider','conv','Provider draft',false)],threads:[thread('a','conv','Provider draft')],want:['Provider draft']},
+           {name:'continued',drafts:[draft('a','local','conv','Edited draft',true)],threads:[thread('a','conv','Original provider draft')],want:['Edited draft']},
+           {name:'unmatched',drafts:[draft('a','local',null,'Local draft',true)],threads:[thread('a','other','Indexed fallback')],want:['Local draft','Indexed fallback']},
+           {name:'account-scoped',drafts:[draft('a','provider','conv','Provider draft',false)],threads:[thread('a','conv','Provider draft'),thread('b','conv','Other account fallback')],want:['Provider draft','Other account fallback']},
+           {name:'keyboard',drafts:[draft('a','provider','conv','Provider draft',false)],threads:[thread('a','conv','Duplicate thread'),thread('a','next','Next thread')],want:['Provider draft','Next thread'],keyboard:true},
+           {name:'distinct-drafts-same-conversation',drafts:[draft('a','provider1','conv','First draft',false),draft('a','provider2','conv','Second draft',false)],threads:[thread('a','conv','Thread representation')],want:['First draft','Second draft']}
+          ]
+          let failures=0
+          for(const s of scenarios){
+           const w=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}})
+           const d=w.document; const q=x=>d.querySelector(x); const caught=[]; const calls=[]
+           w.addEventListener('error',e=>caught.push(String(e.error||e.message)))
+           w.WebSocket=class extends w.EventTarget{close(){}}
+           w.fetch=async(url,opt)=>{
+            if(url==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}))
+            assert.equal(url,'/api/command');const {command}=JSON.parse(opt.body);const key=typeof command==='string'?command:Object.keys(command)[0];calls.push(key)
+            let answer
+            if(key==='Directory')answer={Directory:directory}
+            else if(key==='DraftRows')answer={DraftRows:s.drafts}
+            else if(key==='View'){
+             const v=command.View; const isDraft=v.route.scope?.Mailbox==='@drafts'; const rows=isDraft?s.threads:[]
+             answer={View:{first_ordinal:0,first_conversation:0,revision:1,epoch:v.epoch,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:isDraft?'Drafts':'Inbox',rows_total:rows.length,count:{total:rows.length,unread:0},rows,next:null,tabs:[],active_tab:null}}
+            }else throw Error('Unexpected '+key)
+            return new Response(JSON.stringify({answer}))
+           }
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}))
+           d.body.innerHTML='<div id="app"></div>'
+           try{
+            w.eval(js);await until(()=>calls.includes('DraftRows')&&q('.empty-state'),'initial app not ready')
+            key(w,'k',true);await until(()=>q('#palette-input'),'palette missing')
+            const input=q('#palette-input');input.value='Drafts';input.dispatchEvent(new w.Event('input',{bubbles:true}))
+            const choice=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent==='Drafts');assert(choice);choice.click()
+            await until(()=>calls.filter(k=>k==='View').length===2&&q('.mail-row'),'drafts list missing');await tick();await tick()
+            const subjects=()=>Array.from(d.querySelectorAll('.mail-row .row-subject'),e=>e.textContent)
+            if(s.keyboard){key(w,'j');assert.equal(q('.mail-row.is-cursor .row-subject')?.textContent,'Provider draft');key(w,'j');assert.equal(q('.mail-row.is-cursor .row-subject')?.textContent,'Next thread','keyboard selected a duplicate');}
+            assert.deepEqual(subjects(),s.want);assert.deepEqual(caught,[])
+            console.log('PASS',s.name,JSON.stringify(subjects()))
+           }catch(e){failures++;console.log('FAIL',s.name,e.message,'errors:',caught)}
+           finally{await w.happyDOM.abort();await w.happyDOM.close()}
+          }
+          process.exitCode=failures?1:0
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$(node -p 'require("node:path").resolve("dist").split(require("node:path").sep).join("/")')"
+          node "$test_dir/repro.mjs"

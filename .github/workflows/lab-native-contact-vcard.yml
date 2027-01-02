@@ -1,0 +1,147 @@
+name: PatchLab - native contact vCard verification
+on:
+  push:
+    branches: [ci/contact-vcard-escaping]
+
+permissions:
+  contents: read
+
+# DRAFT: Before creating the isolated ci/* wiring commit, replace SOURCE_SHA with
+# the actual reviewed public fix commit and verify its tree equals SOURCE_TREE.
+# Windows Actions is the one-session exception while the user's PC is switched off.
+env:
+  SOURCE_SHA: 5590de154de20fb8f88af8b2c94600340e7b36ff
+  SOURCE_TREE: cd72b0a1967a73e4a3294b558f601c2cb2592a37
+  BLOOD_JOBS: '2'
+  BLOOD_NO_VERDICT_CACHE: '1'
+  LLVM_VERSION: '21.1.8'
+  LLVM_WIN64_ARCHIVE: clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz
+  LLVM_WIN64_SHA256: 749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47
+
+jobs:
+  macos-native:
+    if: github.repository == 'Vallozzz/crypt' && github.event_name == 'push' && github.ref == 'refs/heads/ci/contact-vcard-escaping' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Confirm exact fix and native Apple Silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          git rev-parse HEAD 'HEAD^{tree}'
+      - name: Install Crypt's checksum-pinned Blood SDK
+        shell: bash
+        run: |
+          bash scripts/install-toolchain.sh
+          ./scripts/b --version
+      - name: Native post regression and package suite (includes vCard fixture)
+        shell: bash
+        run: ./scripts/b --all-errors test --engine native libs/post/*_tests.blood
+      - name: Native workspace check
+        shell: bash
+        run: ./scripts/b --all-errors check
+      - name: Native release build and version smoke
+        shell: bash
+        run: |
+          ./scripts/build --release
+          ./out/blood-crypt --version
+
+  windows-native:
+    if: github.repository == 'Vallozzz/crypt' && github.event_name == 'push' && github.ref == 'refs/heads/ci/contact-vcard-escaping' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Confirm exact fix and native Windows x64
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected native Windows x64' }
+          $actual = (& git rev-parse HEAD).Trim()
+          $tree = (& git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:SOURCE_SHA -or $tree -ne $env:SOURCE_TREE) { throw 'Source commit/tree mismatch' }
+          Write-Host "$actual $tree"
+      - name: Locate MSVC and Windows SDK (Crypt CI convention)
+        run: |
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsOut = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $vsOut.Count -eq 0) { throw 'vswhere failed' }
+          $vsPath = ([string]$vsOut[0]).Trim()
+          if (-not $vsPath) { throw 'Visual Studio not found' }
+          Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          $before = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) { if ($p) { [void]$before.Add($p) } }
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($p in ($env:PATH -split ';')) { if ($p -and -not $before.Contains($p)) { $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append } }
+          foreach ($v in @('INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','VCToolsInstallDir')) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) { "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+      - name: Install Crypt CI's exact LLVM (no persistent cache)
+        run: |
+          $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-$env:LLVM_VERSION"
+          New-Item -ItemType Directory -Path $llvmRoot | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+          curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 -o $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM download failed' }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:LLVM_WIN64_SHA256) { throw 'LLVM SHA mismatch' }
+          & "$env:SystemRoot\System32\tar.exe" -xf $archive --strip-components=1 -C $llvmRoot
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM extraction failed' }
+          (Join-Path $llvmRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CC=$(Join-Path $llvmRoot 'bin\clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Stage native Windows Blood 0.0.27 and verified source SDK
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'crypt-blood-sdk-0.0.27'
+          New-Item -ItemType Directory -Path $sdk | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP 'blood-0.0.27-windows-x86_64.zip'
+          $src = Join-Path $env:RUNNER_TEMP 'blood-v0.0.27-source.tar.gz'
+          curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 -o $zip 'https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-windows-x86_64.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Blood Windows archive download failed' }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051') { throw 'Blood Windows archive SHA mismatch' }
+          curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 -o $src 'https://github.com/anomalyco/blood/archive/refs/tags/v0.0.27.tar.gz'
+          if ($LASTEXITCODE -ne 0) { throw 'Blood source archive download failed' }
+          if ((Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant() -ne '015059a654854868d4cd66f79d1fc7edcede6a4fd2ff69f0289f77eb409e55d4') { throw 'Blood source archive SHA mismatch' }
+          # Crypt's build-win.ps1 explicitly accepts the official raw ZIP layout.
+          # Using raw extraction avoids mutating user PATH or the runner's registry.
+          Expand-Archive -LiteralPath $zip -DestinationPath $sdk
+          $members = @('abi','color','gpu','html','motion','tls','diff','verify','schedule','http','ui','image') | ForEach-Object { "blood-0.0.27/pkg/$_" }
+          & "$env:SystemRoot\System32\tar.exe" -xzf $src -C $sdk --strip-components=1 -- @members
+          if ($LASTEXITCODE -ne 0) { throw 'Blood source SDK extraction failed' }
+          $blood = Join-Path $sdk 'bin\blood.exe'
+          if (-not (Test-Path -LiteralPath $blood -PathType Leaf)) { throw 'Missing blood.exe' }
+          if (-not (Test-Path -LiteralPath (Join-Path $sdk 'share\blood\std-store') -PathType Container)) { throw 'Missing std-store' }
+          $ver = @(& $blood --version)
+          if ($LASTEXITCODE -ne 0 -or $ver.Count -eq 0 -or -not ([string]$ver[0]).StartsWith('blood 0.0.27 (#7bcb4607,')) { throw 'Wrong Windows Blood version' }
+          $ver
+          "BLOOD_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Native release build (stages Crypt's required packages via its own script)
+        run: |
+          & pwsh -NoLogo -NoProfile -File scripts/build-win.ps1 --release
+          if ($LASTEXITCODE -ne 0) { throw 'Crypt Windows release build failed' }
+          & .\out\blood-crypt.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Crypt executable version smoke failed' }
+      - name: Native post regression and package suite (includes vCard fixture)
+        run: |
+          $blood = Join-Path $env:BLOOD_SDK 'bin\blood.exe'
+          $db = Join-Path $PWD '.blood\store'
+          $targets = @(Get-ChildItem -Path 'libs/post' -Filter '*_tests.blood' -File | Sort-Object Name | ForEach-Object { "libs/post/$($_.Name)" })
+          if ($targets -notcontains 'libs/post/contact_escape_tests.blood') { throw 'vCard regression fixture missing' }
+          & $blood --db $db --all-errors test --engine native @targets
+          if ($LASTEXITCODE -ne 0) { throw 'Native post suite failed/refused' }
+      - name: Native workspace check
+        run: |
+          $blood = Join-Path $env:BLOOD_SDK 'bin\blood.exe'
+          & $blood --db (Join-Path $PWD '.blood\store') --all-errors check
+          if ($LASTEXITCODE -ne 0) { throw 'Native workspace check failed' }

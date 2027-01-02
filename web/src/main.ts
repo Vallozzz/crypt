@@ -2027,6 +2027,11 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable
 }
 
+function isNativeEnterTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return target.closest("button, a[href], summary, [role='button'], [role='link']") !== null
+}
+
 function moveCursor(delta: number): void {
   const ids = listCursorIds()
   if (ids.length === 0) return
@@ -2139,7 +2144,7 @@ window.addEventListener("keydown", (ev) => {
     } else if (lower === "k" || key === "ArrowUp") {
       ev.preventDefault()
       moveCursor(-1)
-    } else if (key === "Enter" && state.cursorKey) {
+    } else if (key === "Enter" && state.cursorKey && !ev.defaultPrevented && !isNativeEnterTarget(ev.target)) {
       ev.preventDefault()
       if (state.cursorKey.startsWith("draft:")) {
         const id = state.cursorKey.slice(6)
@@ -2210,7 +2215,7 @@ window.addEventListener("keydown", (ev) => {
       moveCursor(-1)
       return
     }
-    if (key === "Enter" && state.cursorKey) {
+    if (key === "Enter" && state.cursorKey && !ev.defaultPrevented && !isNativeEnterTarget(ev.target)) {
       ev.preventDefault()
       if (state.cursorKey.startsWith("draft:")) {
         const id = state.cursorKey.slice(6)

@@ -1,0 +1,61 @@
+namespace post
+
+const CONTACT_ESCAPE_NOW: u64 = 1_800_000_000_000
+
+priv fn contact_escape_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    db
+}
+
+priv fn contact_escape_import(mut db: sqlite.Db, text: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    run(mut db, "{\"ImportVcard\":{\"vcard\":${std.json.encode(text)}}}", CONTACT_ESCAPE_NOW)?
+}
+
+test "vCard import keeps an escaped semicolon in the organization name" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_escape_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Test Person\r\nEMAIL:test@example.invalid\r\nORG:Research\\; Development;Division\r\nEND:VCARD\r\n"
+        assert contact_escape_import(mut db, card)?.contains("\"added\":1")
+        assert run(mut db, "{\"ContactsList\":{}}", CONTACT_ESCAPE_NOW)?.contains("\"org\":\"Research; Development\"")
+    }
+}
+
+test "vCard N fallback splits only unescaped structured separators" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_escape_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let card = "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Van\\;Dyke;Anna\\;Maria;;;\r\nEMAIL:n@example.invalid\r\nEND:VCARD\r\n"
+        assert contact_escape_import(mut db, card)?.contains("\"added\":1")
+        assert run(mut db, "{\"ContactsList\":{}}", CONTACT_ESCAPE_NOW)?.contains("\"name\":\"Anna;Maria Van;Dyke\"")
+    }
+}
+
+test "vCard export and import preserve an organization with literal separators" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_escape_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let org = "Research; Development\\Lab"
+        let saved = run(mut db, "{\"SaveContact\":{\"name\":\"Test Person\",\"email\":\"test@example.invalid\",\"org\":${std.json.encode(org)}}}", CONTACT_ESCAPE_NOW)?
+        assert saved.contains("\"ContactSaved\"")
+        let exported = run(mut db, "{\"ExportVcard\":{}}", CONTACT_ESCAPE_NOW)?
+        let card = as_text(field(field(std.json.decode_value_bytes(exported, 32)?, "ok"), "Vcard"))?
+        assert card.contains("ORG:Research\\; Development\\\\Lab\r\n")
+        let fresh = contact_escape_db()?
+        defer { sqlite.Db.close(move fresh) ?? () }
+        assert contact_escape_import(mut fresh, card)?.contains("\"added\":1")
+        assert run(mut fresh, "{\"ContactsList\":{}}", CONTACT_ESCAPE_NOW)?.contains("\"org\":${std.json.encode(org)}")
+    }
+}
+
+test "vCard structured fields still separate real subunits and escaped backslashes" {
+    provide { sqlite.SqliteSys } {
+        let db = contact_escape_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Test Person\r\nEMAIL:test@example.invalid\r\nORG:Acme\\\\;Design\r\nEND:VCARD\r\n"
+        assert contact_escape_import(mut db, card)?.contains("\"added\":1")
+        assert run(mut db, "{\"ContactsList\":{}}", CONTACT_ESCAPE_NOW)?.contains("\"org\":${std.json.encode("Acme\\")}")
+    }
+}

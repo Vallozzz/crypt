@@ -1768,7 +1768,15 @@ const actions: Actions = {
       } finally {
         c.saving = false
         c.savePromise = null
-        if (state.compose === c) updateComposeStatus()
+        if (state.compose === c) {
+          updateComposeStatus()
+          // The editor may have rendered while saving (e.g. opening Bcc).
+          // Restore its controls without replacing the user's input fields.
+          for (const button of root.querySelectorAll<HTMLButtonElement>(".compose-footer-left button")) {
+            button.disabled = c.sending
+            if (button.hasAttribute("data-compose-save")) button.textContent = "Save draft"
+          }
+        }
       }
     })()
     c.savePromise = run

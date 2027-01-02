@@ -428,6 +428,17 @@ function updateComposeStatus(): void {
           ? "Unsaved"
           : c.status || "Saved"
   }
+  // Autosave and field edits update in place; keep the error alert in sync too.
+  const notice = root.querySelector<HTMLElement>(".compose-error")
+  if (c.error) {
+    if (notice) {
+      if (notice.textContent !== c.error) notice.textContent = c.error
+    } else {
+      root.querySelector(".compose-footer")?.before(el("p", { class: "compose-error", role: "alert" }, c.error))
+    }
+  } else {
+    notice?.remove()
+  }
   const busy = c.sending || c.saving
   for (const btn of document.querySelectorAll<HTMLButtonElement>("button[data-compose-action]")) {
     btn.disabled = busy

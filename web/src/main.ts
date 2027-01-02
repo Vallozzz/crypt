@@ -747,7 +747,8 @@ async function openConversation(key: ConvKey): Promise<void> {
       if (rich?.html) state.reader.bodies.set(mid, rich.html)
     }
     const msgs = page.messages
-    let hadUnread = false
+    // A tail page can omit unread messages that the conversation row counted.
+    let hadUnread = tail && Boolean(threads[idx]?.facts.unread)
     for (const m of msgs) {
       if (m.header.unread) {
         hadUnread = true

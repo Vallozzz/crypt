@@ -361,6 +361,10 @@ priv fn ct_unfold_lines(text: str) -> Vec<str> {
     let lines: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let has_cur = false
+    let qp = false
+    let soft = false
+    let head_complete = false
+    let head = ""
     let i: u64 = 0
     let n = text.len()
     while i < n {
@@ -370,20 +374,43 @@ priv fn ct_unfold_lines(text: str) -> Vec<str> {
         let next = end
         if next < n && text.byte(next) == '\r' { next += 1 }
         if next < n && text.byte(next) == '\n' { next += 1 }
-        if line.len() > 0 && (line.byte(0) == ' ' || line.byte(0) == '\t') && has_cur {
-            cur.push_str(line[1..line.len()])
-        } else {
+        let folded = line.len() > 0 && (line.byte(0) == ' ' || line.byte(0) == '\t')
+        let boundary = line.eq_ignore_ascii_case("END:VCARD") || line.eq_ignore_ascii_case("BEGIN:VCARD")
+        let continuing = has_cur && (folded || (soft && !boundary))
+        if !continuing {
             if has_cur {
+                if soft { cur.push_byte('=') }
                 let s = cur.to_str() ?? ""
                 if s.len() > 0 { lines.push(s) }
                 cur.clear()
             }
-            cur.push_str(line)
+            qp = false
+            head_complete = false
+            head = ""
             has_cur = true
         }
+        let from = if folded && continuing { 1u64 } else { 0u64 }
+        let part = line[from..line.len()]
+        if !head_complete {
+            let colon = std.bytes.find_byte(part, 0, part.len(), ':')
+            head.push(part[0..colon])
+            if colon < part.len() {
+                // Match only the parameters, just as the value decoder does.
+                let semi = std.bytes.find_byte(head, 0, head.len(), ';')
+                qp = semi < head.len() && lower(head[semi + 1..head.len()]).contains("quoted-printable")
+                head_complete = true
+                head = ""
+            }
+        }
+        // vCard 2.1 quoted-printable soft breaks can continue without indentation.
+        // Hold the trailing '=' until the next line determines whether it is a soft break.
+        soft = qp && part.ends_with("=")
+        let to = if soft { part.len() - 1 } else { part.len() }
+        cur.push_str(part[0..to])
         i = next
     }
     if has_cur {
+        if soft { cur.push_byte('=') }
         let s = cur.to_str() ?? ""
         if s.len() > 0 { lines.push(s) }
     }

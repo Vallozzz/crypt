@@ -1,0 +1,55 @@
+namespace post
+
+priv fn cq_import(mut db: sqlite.Db, raw: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let cmd = "{\"ImportVcard\":{\"vcard\":${std.json.encode(raw)}}}"
+    run(mut db, cmd, 1_800_000_000_000)?
+}
+
+test "vCard import decodes quoted-printable soft breaks across physical lines" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let raw = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jos=C3=\r\n=A9 Example\r\nEMAIL:jose@example.invalid\r\nNOTE;ENCODING=QUOTED-PRINTABLE:First=20line=\r\n=0ASecond\r\nEND:VCARD\r\n"
+        assert cq_import(mut db, raw)?.contains("\"added\":1")
+        let list = run(mut db, "\"ContactsList\"", 1_800_000_000_000)?
+        assert list.contains("José Example")
+        assert list.contains("First line\\nSecond")
+    }
+}
+
+test "vCard import preserves literal equals and ordinary folded lines" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let raw = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Literal=\r\nEMAIL:literal@example.invalid\r\nNOTE:Ordinary\r\n fold\r\nEND:VCARD\r\n"
+        assert cq_import(mut db, raw)?.contains("\"added\":1")
+        let list = run(mut db, "\"ContactsList\"", 1_800_000_000_000)?
+        assert list.contains("Literal=")
+        assert list.contains("Ordinaryfold")
+    }
+}
+
+
+test "vCard import does not treat an extension property name as quoted-printable encoding" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let raw = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Extension\r\nX-QUOTED-PRINTABLE:literal=\r\nEMAIL:extension@example.invalid\r\nEND:VCARD\r\n"
+        assert cq_import(mut db, raw)?.contains("\"added\":1")
+        assert run(mut db, "\"ContactsList\"", 1_800_000_000_000)?.contains("extension@example.invalid")
+    }
+}
+
+test "vCard import recognizes quoted-printable in a folded property header" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let raw = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;\r\n ENCODING=QUOTED-PRINTABLE:Jos=C3=\r\n=A9 Header\r\nEMAIL:header@example.invalid\r\nEND:VCARD\r\n"
+        assert cq_import(mut db, raw)?.contains("\"added\":1")
+        assert run(mut db, "\"ContactsList\"", 1_800_000_000_000)?.contains("José Header")
+    }
+}

@@ -1,0 +1,54 @@
+name: PatchLab native drafts (macOS)
+on:
+  push:
+    branches: [ci/native-drafts-macos-0312]
+permissions:
+  contents: read
+jobs:
+  native:
+    name: ${{ matrix.name }} (macOS arm64)
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: contact-vcard-escaping
+            ref: 461bd230cb8ab9fec8b172e9eb37d788e9cf88e7
+            expected: 73
+          - name: contact-shared-phone
+            ref: ca542e2e76d1c578d8b3f71ec59026bb4fb482e8
+            expected: 75
+          - name: second-native-vcard-qp
+            ref: 1f7a8ad319d60462deff78d2b0ecddbdc0b7497f
+            expected: 73
+          - name: second-native-calendar-all-day
+            ref: a4d1f7e7f50335f5332b3b7f7f3c2f45fb33ec08
+            expected: 72
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Install pinned Blood toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/install-toolchain.sh
+      - name: Native test suite
+        env:
+          EXPECTED: ${{ matrix.expected }}
+          BLOOD_NO_VERDICT_CACHE: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/b --all-errors test libs/post --engine native --offline 2>&1 | tee "$RUNNER_TEMP/native-test.log"
+          grep -E "picked=${EXPECTED} executed=${EXPECTED} passed=${EXPECTED} failed=0 skipped=0 refused=0" "$RUNNER_TEMP/native-test.log"
+      - name: Workspace check
+        run: ./scripts/b --all-errors check
+      - name: Release build and version smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build --release
+          t="$(mktemp -d)"
+          env -i HOME="$t" PATH=/usr/bin:/bin ./out/blood-crypt --version

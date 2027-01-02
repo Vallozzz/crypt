@@ -1,0 +1,136 @@
+name: Crypt web validation (Windows and macOS)
+on:
+  push:
+    branches: ['ci/web-composer-save-controls']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-web-cross-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-composer-save-controls
+  SOURCE_SHA: '672a70e8660905f7aa68ab5b0405b417b62f6a12'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-composer-save-controls' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the reviewed public branch and commit
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_BRANCH" =~ ^fix/[A-Za-z0-9._/-]+$ ]]
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+      - name: Run reviewed DOM regression cases
+        working-directory: web
+        run: |
+          set -euo pipefail
+          node --version
+          node -p 'process.platform + " " + process.arch'
+          test_dir="$(node -e 'const fs=require("node:fs"),path=require("node:path"); process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,"crypt-dom-")).split(path.sep).join("/"))')"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@21.0.4
+          cat > "$test_dir/repro.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url';
+          import path from 'node:path';
+          import assert from 'node:assert/strict';
+          import { readFileSync, readdirSync } from 'node:fs';
+          const { Window } = await import(process.env.HAPPY_DOM_MODULE ? pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href : 'happy-dom');
+          const dir = path.resolve(process.env.CRYPT_WEB_DIST || 'web/dist', 'assets');
+          const js = readFileSync(path.join(dir, readdirSync(dir).find(n => /^app-.*\.js$/.test(n))), 'utf8');
+          const tick = () => new Promise(r=>setTimeout(r, 5));
+          const until = async (fn,msg) => {for(let i=0;i<1200;i++){if(fn())return;await tick()}throw Error(msg)};
+          const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve}};
+          const count={total:0,unread:0};
+          const view={first_ordinal:0,first_conversation:0,revision:1,epoch:1,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:'Inbox',rows_total:0,count,rows:[],next:null,tabs:[],active_tab:null};
+          const draft=(body='',rev=1)=>({server:'Local',other_version:null,quote:'',from:'a@example.invalid',id:'local-draft',account:'a',revision:rev,mode:'New',fields:{to:['recipient@example.invalid'],cc:[],bcc:[],subject:'Synthetic subject',body},thread:'thread-1',parent_id:null,refs:[],attachments:[]});
+          let failures=0;
+          for(const scenario of ['manual-save-send','manual-save-discard','failed-save-retry','autosave-rerender','read-only-account-label','edit-during-save','ordinary-save-no-rerender']){
+           const w=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}});
+           const d=w.document,q=s=>d.querySelector(s), body=()=>q('textarea[aria-label="Message body"]'), status=()=>q('#compose-status')?.textContent;
+           const footer=()=>[...d.querySelectorAll('.compose-footer-left button')];
+           const btn=title=>footer().find(b=>b.textContent===title);
+           const canSend=scenario!=='read-only-account-label';
+           const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:canSend,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'};
+           const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count};
+           const first=deferred(), saves=[], sends=[], discards=[], caught=[];
+           w.addEventListener('error',e=>caught.push(String(e.error||e.message)));
+           w.WebSocket=class extends w.EventTarget{close(){}};
+           w.fetch=async (p,opt)=>{
+            if(p==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}));
+            assert.equal(p,'/api/command');const {command}=JSON.parse(opt.body);const key=typeof command==='string'?command:Object.keys(command)[0];let answer;
+            switch(key){
+            case 'Directory':answer={Directory:directory};break;
+            case 'View':answer={View:view};break;
+            case 'DraftRows':answer={DraftRows:[]};break;
+            case 'BeginDraft':answer={Draft:draft()};break;
+            case 'SaveDraft':saves.push(command.SaveDraft);if(saves.length===1){await first.promise;if(scenario==='failed-save-retry')return new Response(JSON.stringify({fault:'Busy'}));}answer={Draft:draft(command.SaveDraft.fields.body,command.SaveDraft.revision+1)};break;
+            case 'SendDraft':sends.push(command.SendDraft);answer={Submission:{id:123,account:'a',state:'held',due_ms:10000,waiting:null,failure:null}};break;
+            case 'DiscardDraft':discards.push(command.DiscardDraft);answer='Removed';break;
+            default:throw Error('Unexpected '+key);
+            }
+            return new Response(JSON.stringify({answer}));
+           };
+           d.body.innerHTML='<div id="app"></div>';
+           const input=(el,val)=>{el.value=val;el.dispatchEvent(new w.Event('input',{bubbles:true}));};
+           try{
+            w.eval(js);await until(()=>q('.mail-bar-compose'),'compose missing');q('.mail-bar-compose').click();await until(body,'editor missing');
+            input(body(),'first words');
+            if(scenario!=='autosave-rerender')btn('Save draft').click();
+            await until(()=>saves.length===1,'SaveDraft missing');assert.equal(status(),'Saving…');
+            if(scenario!=='ordinary-save-no-rerender'){
+             q('.compose-bcc-btn').click();await until(()=>q('input[aria-label="Bcc"]'),'Bcc did not expand');
+             assert(footer().every(b=>b.disabled),'rerender while saving should reflect busy state');
+             if(!canSend)assert(btn('Saving…'),'read-only account save button label');
+            }
+            if(scenario==='edit-during-save')input(body(),'second words');
+            first.resolve();
+            await until(()=>status()!=='Saving…','save did not settle');
+            const expected=scenario==='failed-save-retry'||scenario==='edit-during-save'?'Unsaved':'Saved';
+            assert.equal(status(),expected);
+            assert(footer().every(b=>!b.disabled),'settled save left disabled footer buttons');
+            assert(btn('Save draft'),'Save draft label was not restored');
+            assert.equal(body()?.value,scenario==='edit-during-save'?'second words':'first words');
+            if(scenario==='manual-save-send'){btn('Send').click();await until(()=>sends.length===1,'SendDraft missing');assert.deepEqual(sends,[{id:'local-draft',revision:2}]);}
+            if(scenario==='manual-save-discard'){btn('Discard').click();await until(()=>discards.length===1,'DiscardDraft missing');assert.deepEqual(discards,[{id:'local-draft',revision:2}]);}
+            if(scenario==='failed-save-retry'||scenario==='edit-during-save'){btn('Save draft').click();await until(()=>saves.length===2&&status()==='Saved','retry or follow-up save failed');assert.equal(saves[1].fields.body,scenario==='edit-during-save'?'second words':'first words');assert.equal(saves[1].revision,scenario==='edit-during-save'?2:1);}
+            assert.deepEqual(caught,[]);console.log('PASS',scenario,'SaveDraft',saves.length,'SendDraft',sends.length,'DiscardDraft',discards.length);
+           }catch(e){failures++;console.log('FAIL',scenario,e.message,'status',status(),'footer',footer().map(b=>[b.textContent,b.disabled]),'SaveDraft',saves.length,'errors',caught)}
+           finally{first.resolve();await w.happyDOM.abort();await w.happyDOM.close();}
+          }
+          process.exitCode=failures?1:0;
+          REGRESSION_EOF
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$(node -p 'require("node:path").resolve("dist").split(require("node:path").sep).join("/")')"
+          node "$test_dir/repro.mjs"

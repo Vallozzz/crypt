@@ -1,0 +1,397 @@
+name: PatchLab - Crypt Classic list macOS validation
+on:
+  push:
+    branches: ['ci/web-refresh-compose-list']
+permissions:
+  contents: read
+concurrency:
+  group: crypt-classic-list-macos
+  cancel-in-progress: true
+env:
+  SOURCE_BRANCH: fix/web-refresh-compose-list
+  SOURCE_SHA: 'b58c19938ae389d8c647dc9b54892ed37e02ed59'
+  SOURCE_TREE: 'f28d2ea5149c374b949ac74bcc3f9046f0ad7f59'
+jobs:
+  web:
+    if: github.repository == 'Vallozzz/crypt' && github.event.repository.private == false && github.ref == 'refs/heads/ci/web-refresh-compose-list' && github.event_name == 'push'
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Confirm reviewed public fix branch
+        run: |
+          set -euo pipefail
+          actual="$(git ls-remote --exit-code --heads https://github.com/Vallozzz/crypt.git "refs/heads/$SOURCE_BRANCH")"
+          [[ "$actual" == "$SOURCE_SHA"$'\t'"refs/heads/$SOURCE_BRANCH" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Vallozzz/crypt
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Confirm exact source and native Intel runner
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(uname -m)" = x86_64
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Web suite, typecheck and production build
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun --version
+          bun install --frozen-lockfile
+          bun test
+          bun run typecheck
+          bun run build
+      - name: Reproduce reviewed DOM regression cases
+        working-directory: web
+        run: |
+          set -euo pipefail
+          test_dir="$(mktemp -d "$RUNNER_TEMP/crypt-323.XXXXXX")"
+          npm --prefix "$test_dir" --cache "$test_dir/cache" install --ignore-scripts --no-audit --no-fund happy-dom@21.0.4
+          export HAPPY_DOM_MODULE="$test_dir/node_modules/happy-dom/lib/index.js"
+          export CRYPT_WEB_DIST="$PWD/dist"
+          cat > "$test_dir/refresh.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url'
+          import path from 'node:path'
+          import assert from 'node:assert/strict'
+          import { readFileSync, readdirSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          const { Window }=await import(process.env.HAPPY_DOM_MODULE?pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href:'happy-dom')
+          const assets=path.resolve(process.env.CRYPT_WEB_DIST||'web/dist','assets')
+          const js=readFileSync(process.env.CRYPT_BUNDLE||path.join(assets,readdirSync(assets).find(n=>/^app-.*\.js$/.test(n))),'utf8')
+          const tick=()=>new Promise(r=>setTimeout(r,0))
+          const until=async(fn,msg)=>{for(let i=0;i<1300;i++){if(fn())return;await tick()}throw Error(msg)}
+          const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve}}
+          const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'}
+          const count={total:82,unread:0}
+          const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count}
+          const thread=(id,subject)=>({key:{account:'a',id},facts:{account:'a',id,subject,date:0,category:'',team:false,unread:false,starred:false,attachment:false,invite:false,messages:1,sender:'Demo',preview:'',sender_address:'a@example.invalid',unread_count:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null})
+          const rows=(label,length=82)=>Array.from({length},(_,i)=>thread(label+'-'+i,label+' '+i))
+          let fails=0
+          for(const scenario of ['mailbox','search','mailbox-duplicate-click','search-duplicate-click','navigate-pending','search-exit-pending','mailbox-repeat-refresh','search-repeat-refresh','search-refresh-fails','mailbox-no-more','search-compose-refresh-fails','search-compose-no-more','mailbox-compose-no-more','mailbox-compose-page','search-compose-page','normal-pagination']){
+           const searching=scenario.startsWith('search'); const normal=scenario==='normal-pagination'; const composing=scenario.includes('-compose-')
+           const w=new Window({url:'http://localhost/?ui='+(composing?'classic':'mail'),settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}})
+           const d=w.document;const q=s=>d.querySelector(s); const subjects=()=>Array.from(d.querySelectorAll('.row-subject'),e=>e.textContent)
+           const calls=[],faults=[],errors=[];let ws,revision=1,held=false
+           const draft=(body='',rev=1)=>({server:'Local',other_version:null,quote:'',from:'a@example.invalid',id:'local-draft',account:'a',revision:rev,mode:'New',fields:{to:[],cc:[],bcc:[],subject:'Draft',body},thread:null,parent_id:null,refs:[],attachments:[]})
+           const gate=defer()
+           w.addEventListener('error',e=>errors.push(String(e.error||e.message)))
+           w.WebSocket=class extends w.EventTarget{constructor(){super();ws=this}close(){}}
+           const response=answer=>new Response(JSON.stringify({answer}));const fault=f=>new Response(JSON.stringify({fault:f}))
+           w.fetch=async(url,opt)=>{
+            if(url==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}))
+            assert.equal(url,'/api/command');const {command}=JSON.parse(opt.body);const type=typeof command==='string'?command:Object.keys(command)[0]
+            if(type==='Directory')return response({Directory:{...directory,revision}})
+            if(type==='DraftRows')return response({DraftRows:[]})
+            if(type==='BeginDraft')return response({Draft:draft()})
+            if(type==='SaveDraft')return response({Draft:draft(command.SaveDraft.fields.body,command.SaveDraft.revision+1)})
+            if(type!=='View'&&type!=='SearchMail')throw Error('Unexpected '+type)
+            const v=command[type],rev=revision,search=type==='SearchMail',scope=search?v.text:v.route.scope
+            const label=scope==='Starred'?'Starred':search?'Search-'+rev:'Inbox-'+rev
+            const r=scenario.includes('no-more')&&rev===2?rows(label).slice(0,20):rows(label,search?1002:82),start=v.after?Number(v.after.split(':')[search?2:3]):0
+            calls.push({type,scope,after:v.after,rev,epoch:v.epoch})
+            if(v.after){
+             const parts=v.after.split(':')
+             const stale=!search&&(Number(parts[1])!==rev||Number(parts[2])!==v.epoch)
+             if(stale){faults.push('Stale');return fault('Stale')}
+            }else if(!normal&&rev===2&&!held&&((searching&&search)||(!searching&&!search&&scope==='Inboxes'))){
+             held=true; await gate.promise
+             if(scenario.endsWith('refresh-fails'))return fault('Invalid')
+            }
+            const end=Math.min(start+v.limit,r.length)
+            const searchCursorRev=search&&v.after?Number(v.after.split(':')[1]):rev
+            const range=`search:${searchCursorRev}:${end}:1`
+            const tag=search?createHash('sha256').update(`${range}:${v.scope.length}:${v.scope}:${v.text}`).digest('hex'):''
+            const next=end<r.length?(search?`${range}:${tag}`:`page:${rev}:${v.epoch}:${end}`):null
+            if(search)return response({SearchPage:{revision:rev,top:0,hits:r.slice(start,end).map(row=>({row})),total:Math.min(r.length,1000),more:r.length>1000,next,changed:searchCursorRev!==rev}})
+            return response({View:{first_ordinal:start,first_conversation:start,revision:rev,epoch:v.epoch,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:label,rows_total:r.length,count,rows:r.slice(start,end).map(Thread=>({Thread})),next,tabs:[],active_tab:null}})
+           }
+           const more=()=>[...d.querySelectorAll('button')].find(x=>['Load more','Loading…'].includes(x.textContent.trim()))
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}))
+           const palette=async(label,query='')=>{key(w,'k',true);await until(()=>q('#palette-input'),'palette missing');if(query){const input=q('#palette-input');input.value=query;input.dispatchEvent(new w.Event('input',{bubbles:true}))}const c=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent.startsWith(label));assert(c);c.click()}
+           const assertRows=(label,n)=>assert.deepEqual(subjects(),Array.from({length:n},(_,i)=>label+' '+i))
+           d.body.innerHTML='<div id="app"></div>'
+           try{
+            w.eval(js);await until(()=>subjects().length===40,'Inbox first page missing')
+            if(searching){await palette('Search mail for','unique needle');await until(()=>subjects()[0]==='Search-1 0','initial search missing')}
+            if(normal){more().click();await until(()=>subjects().length===80,'normal page failed');assertRows('Inbox-1',80);assert.deepEqual(faults,[])}
+            else{
+             revision=2;ws.dispatchEvent(new w.MessageEvent('message',{data:JSON.stringify({type:'notice'})}))
+             await until(()=>held,'quiet refresh did not start')
+             const before=calls.length
+             const button=more();assert(button,'Load more hidden before refresh');button.click()
+             if(scenario.includes('duplicate'))button.click()
+             await tick();await tick()
+             const earlyPage=calls.slice(before).some(c=>c.after)
+             if(composing){
+              key(w,'c');await until(()=>q('.compose-textarea'),'classic compose missing')
+              const body=q('.compose-textarea');body.value='CURRENT UNSAVED BODY';body.dispatchEvent(new w.Event('input',{bubbles:true}))
+              body.focus();body.setSelectionRange(3,8)
+             }
+             if(scenario==='navigate-pending'){
+              await palette('Starred');await until(()=>subjects()[0]==='Starred 0','Starred navigation failed');gate.resolve();await tick();await tick();assertRows('Starred',40)
+              assert.equal(calls.filter(c=>c.after&&c.scope==='Starred').length,0,'old click applied to new mailbox')
+             }else if(scenario==='search-exit-pending'){
+              key(w,'Escape');await until(()=>subjects()[0]==='Inbox-2 0','underlying mailbox refresh missing');gate.resolve();await tick();await tick();assertRows('Inbox-2',40)
+              assert.equal(calls.filter(c=>c.after&&c.type==='View').length,0,'old search click applied to mailbox')
+             }else if(scenario.includes('repeat-refresh')){
+              revision=3;ws.dispatchEvent(new w.MessageEvent('message',{data:JSON.stringify({type:'notice'})}))
+              await until(()=>subjects()[0]===(searching?'Search-3 0':'Inbox-3 0'),'newer refresh did not replace pending refresh')
+              gate.resolve()
+              await until(()=>subjects().length===80||faults.length,'deferred pagination after another refresh did not settle')
+              assertRows(searching?'Search-3':'Inbox-3',80)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,1)
+              assert(calls.find(c=>c.after).after.startsWith(searching?'search:3:':'page:3:'))
+             }else if(scenario.endsWith('refresh-fails')){
+              gate.resolve();await until(()=>more()&&!more().disabled,'failed quiet refresh left pagination disabled')
+              assertRows('Search-1',40)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,0,'failed replacement still issued a queued continuation')
+             }else if(scenario.includes('no-more')){
+              gate.resolve();await until(()=>subjects().length===20||faults.length,'short replacement did not settle')
+              assertRows(searching?'Search-2':'Inbox-2',20)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,0,'queued continuation sent without a new cursor')
+              assert(!more())
+             }else{
+              gate.resolve()
+              await until(()=>subjects().length===80||faults.length,'deferred pagination did not settle')
+              assertRows(searching?'Search-2':'Inbox-2',80)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,1,'queued click was lost or duplicated')
+              assert(calls.find(c=>c.after).after.startsWith(searching?'search:2:':'page:2:'),'old cursor reused')
+             }
+             if(composing){
+              assert.equal(q('.compose-textarea')?.value,'CURRENT UNSAVED BODY','compose body lost')
+              assert.equal(d.activeElement,q('.compose-textarea'),'compose focus lost')
+              assert.equal(q('.compose-textarea')?.selectionStart,3,'compose caret start lost')
+              assert.equal(q('.compose-textarea')?.selectionEnd,8,'compose caret end lost')
+             }
+             assert.equal(earlyPage,false,'pagination ran against stale cursor during replacement')
+             assert.deepEqual(faults,[])
+            }
+            assert.deepEqual(errors,[]);console.log('PASS',scenario,JSON.stringify(calls))
+           }catch(e){fails++;console.log('FAIL',scenario,e.message,JSON.stringify(calls),faults,errors)}
+           finally{gate.resolve();await w.happyDOM.abort();await w.happyDOM.close()}
+          }
+          process.exitCode=fails?1:0
+          REGRESSION_EOF
+          test "$(shasum -a 256 "$test_dir/refresh.mjs" | awk '{print $1}')" = 'dc42ce343772d6ccc76299735b9046e4b183a252620d5346b249e597d463a5a2'
+          node "$test_dir/refresh.mjs"
+          cat > "$test_dir/search.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url'
+          import path from 'node:path'
+          import assert from 'node:assert/strict'
+          import { readFileSync, readdirSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          const {Window}=await import(process.env.HAPPY_DOM_MODULE?pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href:'happy-dom')
+          const assets=path.resolve(process.env.CRYPT_WEB_DIST||'web/dist','assets')
+          const js=readFileSync(process.env.CRYPT_BUNDLE||path.join(assets,readdirSync(assets).find(n=>/^app-.*\.js$/.test(n))),'utf8')
+          const tick=()=>new Promise(r=>setTimeout(r,0))
+          const until=async(fn,msg)=>{for(let i=0;i<500;i++){if(fn())return;await tick()}throw Error(msg)}
+          const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'}
+          const count={total:0,unread:0}
+          const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count}
+          const thread=(idx,text)=>({key:{account:'a',id:String(idx)},facts:{account:'a',id:String(idx),subject:text+' '+idx,date:0,category:'',team:false,unread:false,starred:false,attachment:false,invite:false,messages:1,sender:'Demo',preview:'',sender_address:'a@example.invalid',unread_count:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null})
+          const scenarios=[
+           {name:'0-results',n:0,pages:0},
+           {name:'39-results',n:39,pages:0},
+           {name:'40-results',n:40,pages:0},
+           {name:'41-results',n:41,pages:1},
+           {name:'80-results',n:80,pages:1},
+           {name:'82-results',n:82,pages:2},
+           {name:'1000-results',n:1000,pages:1},
+           {name:'1001-results',n:1001,pages:1},
+           {name:'new-query-resets-next',n:82,pages:1,reset:true}
+          ]
+          let fails=0
+          for(const s of scenarios){
+           const w=new Window({url:'http://localhost/?ui=mail',settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}})
+           const d=w.document;const q=x=>d.querySelector(x);const subjects=()=>Array.from(d.querySelectorAll('.row-subject'),e=>e.textContent)
+           const calls=[],errors=[]
+           w.addEventListener('error',e=>errors.push(String(e.error||e.message)))
+           w.WebSocket=class extends w.EventTarget{close(){}}
+           const response=answer=>new Response(JSON.stringify({answer}))
+           w.fetch=async(url,opt)=>{
+            if(url==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}))
+            assert.equal(url,'/api/command');const {command}=JSON.parse(opt.body);const type=typeof command==='string'?command:Object.keys(command)[0]
+            if(type==='Directory')return response({Directory:directory})
+            if(type==='DraftRows')return response({DraftRows:[]})
+            if(type==='View')return response({View:{first_ordinal:0,first_conversation:0,revision:1,epoch:command.View.epoch,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:'Inbox',rows_total:0,count,rows:[],next:null,tabs:[],active_tab:null}})
+            assert.equal(type,'SearchMail');const v=command.SearchMail,n=v.text==='new needle'?3:s.n
+            const hash=offset=>{const range=`search:1:${offset}:1`;return `${range}:${createHash('sha256').update(`${range}:${v.scope.length}:${v.scope}:${v.text}`).digest('hex')}`}
+            const start=v.after?Number(v.after.split(':')[2]):0
+            if(v.after)assert.equal(v.after,hash(start))
+            const end=Math.min(start+v.limit,n),next=end<n?hash(end):null
+            // q_search_mail count caps at 1000 and sets 'more' independently of the page cursor.
+            calls.push({text:v.text,after:v.after,more:n>1000,next})
+            return response({SearchPage:{revision:1,top:0,hits:Array.from({length:end-start},(_,i)=>({row:thread(start+i,v.text)})),total:Math.min(n,1000),more:n>1000,next,changed:false}})
+           }
+           const more=()=>[...d.querySelectorAll('button')].find(x=>x.textContent.trim()==='Load more')
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}))
+           const assertRows=(text,n)=>assert.deepEqual(subjects(),Array.from({length:n},(_,i)=>text+' '+i))
+           const search=async(query)=>{key(w,'k',true);await until(()=>q('#palette-input'),'palette missing');const input=q('#palette-input');input.value=query;input.dispatchEvent(new w.Event('input',{bubbles:true}));const row=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent.startsWith('Search mail for'));assert(row);row.click()}
+           d.body.innerHTML='<div id="app"></div>'
+           try{
+            w.eval(js);await until(()=>q('.empty-state')&&!d.body.textContent.includes('Loading…'),'initial inbox missing')
+            await search('unique needle');await until(()=>calls.length===1&&subjects().length===Math.min(s.n,40)&&!d.body.textContent.includes('Searching…'),'first search page missing')
+            assertRows('unique needle',Math.min(s.n,40))
+            for(let page=0;page<s.pages;page++){
+             assert(more(),'Load more hidden despite SearchPage.next')
+             more().click();const expected=Math.min(s.n,(page+2)*40);await until(()=>subjects().length===expected,'continuation did not arrive');assertRows('unique needle',expected)
+            }
+            if(s.reset){await search('new needle');await until(()=>subjects()[0]==='new needle 0','new search missing');assertRows('new needle',3);assert(!more(),'old cursor remained in new search')}
+            else assert.equal(!!more(),subjects().length<s.n,'Load more did not track actual next cursor')
+            assert.equal(calls.filter(c=>c.text==='unique needle').length,1+s.pages)
+            assert.deepEqual(errors,[]);console.log('PASS',s.name,JSON.stringify(calls))
+           }catch(e){fails++;console.log('FAIL',s.name,e.message,JSON.stringify(calls),errors)}
+           finally{await w.happyDOM.abort();await w.happyDOM.close()}
+          }
+          process.exitCode=fails?1:0
+          REGRESSION_EOF
+          test "$(shasum -a 256 "$test_dir/search.mjs" | awk '{print $1}')" = '5de1e2cccccb064f9d5df4f41b07d0a21a1e1c71eb985feb53ad799270266967'
+          node "$test_dir/search.mjs"
+          cat > "$test_dir/focus.mjs" <<'REGRESSION_EOF'
+          import { pathToFileURL } from 'node:url'
+          import path from 'node:path'
+          import assert from 'node:assert/strict'
+          import { readFileSync, readdirSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          const { Window }=await import(process.env.HAPPY_DOM_MODULE?pathToFileURL(path.resolve(process.env.HAPPY_DOM_MODULE)).href:'happy-dom')
+          const assets=path.resolve(process.env.CRYPT_WEB_DIST||'web/dist','assets')
+          const js=readFileSync(process.env.CRYPT_BUNDLE||path.join(assets,readdirSync(assets).find(n=>/^app-.*\.js$/.test(n))),'utf8')
+          const tick=()=>new Promise(r=>setTimeout(r,0))
+          const until=async(fn,msg)=>{for(let i=0;i<1300;i++){if(fn())return;await tick()}throw Error(msg)}
+          const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve}}
+          const acct={info:{id:'a',name:'Demo',kind:'IMAP',owner:'local',address:'a@example.invalid'},identities:[],sender_aliases:[],rights:{can_draft:true,can_send:true,open:true,mark:'local',star:'local',archive:'local',trash:'local',remote_writes:false},trouble:null,sync:'Idle'}
+          const count={total:82,unread:0}
+          const directory={keep_draft_copy:false,repairing:false,network:'Online',download_anyway:false,auto_images:false,revision:1,auto_archive_signin:false,accounts:[acct],boxes:[],unified:[],inbox:count,starred:count}
+          const thread=(id,subject)=>({key:{account:'a',id},facts:{account:'a',id,subject,date:0,category:'',team:false,unread:false,starred:false,attachment:false,invite:false,messages:1,sender:'Demo',preview:'',sender_address:'a@example.invalid',unread_count:0,draft:false},participants:'Demo',people:[],lead:'',mailboxes:[],fresh:false,impostor:null,signin:null})
+          const rows=(label,length=82)=>Array.from({length},(_,i)=>thread(label+'-'+i,label+' '+i))
+          let fails=0
+          for(const scenario of ['mailbox','search','mailbox-duplicate-click','search-duplicate-click','navigate-pending','search-exit-pending','mailbox-repeat-refresh','search-repeat-refresh','search-refresh-fails','mailbox-no-more','search-compose-refresh-fails','search-compose-no-more','mailbox-compose-no-more','mailbox-compose-page','search-compose-page','normal-pagination','search-compose-clear-focus','mailbox-compose-loadmore-focus','search-compose-input-focus']){
+           const searching=scenario.startsWith('search'); const normal=scenario==='normal-pagination'; const composing=scenario.includes('-compose-');const focusOnly=scenario.endsWith('-focus')
+           const w=new Window({url:'http://localhost/?ui='+(composing?'classic':'mail'),settings:{enableJavaScriptEvaluation:true,disableJavaScriptFileLoading:true,disableCSSFileLoading:true,disableComputedStyleRendering:true}})
+           const d=w.document;const q=s=>d.querySelector(s); const subjects=()=>Array.from(d.querySelectorAll('.row-subject'),e=>e.textContent)
+           const calls=[],faults=[],errors=[];let ws,revision=1,held=false
+           const draft=(body='',rev=1)=>({server:'Local',other_version:null,quote:'',from:'a@example.invalid',id:'local-draft',account:'a',revision:rev,mode:'New',fields:{to:[],cc:[],bcc:[],subject:'Draft',body},thread:null,parent_id:null,refs:[],attachments:[]})
+           const gate=defer()
+           w.addEventListener('error',e=>errors.push(String(e.error||e.message)))
+           w.WebSocket=class extends w.EventTarget{constructor(){super();ws=this}close(){}}
+           const response=answer=>new Response(JSON.stringify({answer}));const fault=f=>new Response(JSON.stringify({fault:f}))
+           w.fetch=async(url,opt)=>{
+            if(url==='/api/info')return new Response(JSON.stringify({version:'0.3.11',protocol:1,local:true}))
+            assert.equal(url,'/api/command');const {command}=JSON.parse(opt.body);const type=typeof command==='string'?command:Object.keys(command)[0]
+            if(type==='Directory')return response({Directory:{...directory,revision}})
+            if(type==='DraftRows')return response({DraftRows:[]})
+            if(type==='BeginDraft')return response({Draft:draft()})
+            if(type==='SaveDraft')return response({Draft:draft(command.SaveDraft.fields.body,command.SaveDraft.revision+1)})
+            if(type!=='View'&&type!=='SearchMail')throw Error('Unexpected '+type)
+            const v=command[type],rev=revision,search=type==='SearchMail',scope=search?v.text:v.route.scope
+            const label=scope==='Starred'?'Starred':search?'Search-'+rev:'Inbox-'+rev
+            const r=scenario.includes('no-more')&&rev===2?rows(label).slice(0,20):rows(label,search?1002:82),start=v.after?Number(v.after.split(':')[search?2:3]):0
+            calls.push({type,scope,after:v.after,rev,epoch:v.epoch})
+            if(v.after){
+             const parts=v.after.split(':')
+             const stale=!search&&(Number(parts[1])!==rev||Number(parts[2])!==v.epoch)
+             if(stale){faults.push('Stale');return fault('Stale')}
+            }else if(!normal&&rev===2&&!held&&((searching&&search)||(!searching&&!search&&scope==='Inboxes'))){
+             held=true; await gate.promise
+             if(scenario.endsWith('refresh-fails'))return fault('Invalid')
+            }
+            const end=Math.min(start+v.limit,r.length)
+            const searchCursorRev=search&&v.after?Number(v.after.split(':')[1]):rev
+            const range=`search:${searchCursorRev}:${end}:1`
+            const tag=search?createHash('sha256').update(`${range}:${v.scope.length}:${v.scope}:${v.text}`).digest('hex'):''
+            const next=end<r.length?(search?`${range}:${tag}`:`page:${rev}:${v.epoch}:${end}`):null
+            if(search)return response({SearchPage:{revision:rev,top:0,hits:r.slice(start,end).map(row=>({row})),total:Math.min(r.length,1000),more:r.length>1000,next,changed:searchCursorRev!==rev}})
+            return response({View:{first_ordinal:start,first_conversation:start,revision:rev,epoch:v.epoch,clock:{now_ms:0,offset_s:0,zone:'UTC',hour12:false},title:label,rows_total:r.length,count,rows:r.slice(start,end).map(Thread=>({Thread})),next,tabs:[],active_tab:null}})
+           }
+           const more=()=>[...d.querySelectorAll('button')].find(x=>['Load more','Loading…'].includes(x.textContent.trim()))
+           const key=(target,key,ctrlKey=false)=>target.dispatchEvent(new w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}))
+           const palette=async(label,query='')=>{key(w,'k',true);await until(()=>q('#palette-input'),'palette missing');if(query){const input=q('#palette-input');input.value=query;input.dispatchEvent(new w.Event('input',{bubbles:true}))}const c=[...d.querySelectorAll('.palette-row')].find(x=>x.querySelector('.palette-row-title')?.textContent.startsWith(label));assert(c);c.click()}
+           const assertRows=(label,n)=>assert.deepEqual(subjects(),Array.from({length:n},(_,i)=>label+' '+i))
+           d.body.innerHTML='<div id="app"></div>'
+           try{
+            w.eval(js);await until(()=>subjects().length===40,'Inbox first page missing')
+            if(searching){await palette('Search mail for','unique needle');await until(()=>subjects()[0]==='Search-1 0','initial search missing')}
+            if(normal){more().click();await until(()=>subjects().length===80,'normal page failed');assertRows('Inbox-1',80);assert.deepEqual(faults,[])}
+            else{
+             revision=2;ws.dispatchEvent(new w.MessageEvent('message',{data:JSON.stringify({type:'notice'})}))
+             await until(()=>held,'quiet refresh did not start')
+             const before=calls.length
+             const button=more();assert(button,'Load more hidden before refresh');if(!focusOnly)button.click()
+             if(scenario.includes('duplicate'))button.click()
+             await tick();await tick()
+             const earlyPage=calls.slice(before).some(c=>c.after)
+             let composeNode
+             if(composing){
+              key(w,'c');await until(()=>q('.compose-textarea'),'classic compose missing')
+              const body=q('.compose-textarea');composeNode=body;body.value='CURRENT UNSAVED BODY';body.dispatchEvent(new w.Event('input',{bubbles:true}))
+              body.focus();body.setSelectionRange(3,8)
+              if(focusOnly){
+               const control=scenario.includes('clear')?q('button[aria-label="Clear search"]'):scenario.includes('loadmore')?more():q('.search-bar-input')
+               assert(control);control.focus();assert.equal(d.activeElement,control)
+               if(scenario.includes('input')){control.value='typed locally';control.dispatchEvent(new w.Event('input',{bubbles:true}));control.setSelectionRange(2,7,'backward')}
+              }
+             }
+             if(scenario==='navigate-pending'){
+              await palette('Starred');await until(()=>subjects()[0]==='Starred 0','Starred navigation failed');gate.resolve();await tick();await tick();assertRows('Starred',40)
+              assert.equal(calls.filter(c=>c.after&&c.scope==='Starred').length,0,'old click applied to new mailbox')
+             }else if(scenario==='search-exit-pending'){
+              key(w,'Escape');await until(()=>subjects()[0]==='Inbox-2 0','underlying mailbox refresh missing');gate.resolve();await tick();await tick();assertRows('Inbox-2',40)
+              assert.equal(calls.filter(c=>c.after&&c.type==='View').length,0,'old search click applied to mailbox')
+             }else if(scenario.includes('repeat-refresh')){
+              revision=3;ws.dispatchEvent(new w.MessageEvent('message',{data:JSON.stringify({type:'notice'})}))
+              await until(()=>subjects()[0]===(searching?'Search-3 0':'Inbox-3 0'),'newer refresh did not replace pending refresh')
+              gate.resolve()
+              await until(()=>subjects().length===80||faults.length,'deferred pagination after another refresh did not settle')
+              assertRows(searching?'Search-3':'Inbox-3',80)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,1)
+              assert(calls.find(c=>c.after).after.startsWith(searching?'search:3:':'page:3:'))
+             }else if(focusOnly){
+              gate.resolve();await until(()=>subjects()[0]===(searching?'Search-2 0':'Inbox-2 0'),'quiet replacement missing');assertRows(searching?'Search-2':'Inbox-2',40)
+              const control=scenario.includes('clear')?q('button[aria-label="Clear search"]'):scenario.includes('loadmore')?more():q('.search-bar-input')
+              assert(control);assert.equal(d.activeElement,control,'still-present list control lost focus')
+              if(scenario.includes('input')){assert.equal(control.value,'typed locally');assert.equal(control.selectionStart,2);assert.equal(control.selectionEnd,7);assert.equal(control.selectionDirection,'backward')}
+              assert.equal(calls.slice(before).filter(c=>c.after).length,0,'unexpected pagination')
+             }else if(scenario.endsWith('refresh-fails')){
+              gate.resolve();await until(()=>more()&&!more().disabled,'failed quiet refresh left pagination disabled')
+              assertRows('Search-1',40)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,0,'failed replacement still issued a queued continuation')
+             }else if(scenario.includes('no-more')){
+              gate.resolve();await until(()=>subjects().length===20||faults.length,'short replacement did not settle')
+              assertRows(searching?'Search-2':'Inbox-2',20)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,0,'queued continuation sent without a new cursor')
+              assert(!more())
+             }else{
+              gate.resolve()
+              await until(()=>subjects().length===80||faults.length,'deferred pagination did not settle')
+              assertRows(searching?'Search-2':'Inbox-2',80)
+              assert.equal(calls.slice(before).filter(c=>c.after).length,1,'queued click was lost or duplicated')
+              assert(calls.find(c=>c.after).after.startsWith(searching?'search:2:':'page:2:'),'old cursor reused')
+             }
+             if(composing){
+              assert.equal(q('.compose-textarea'),composeNode,'compose node replaced')
+              assert.equal(q('.compose-textarea')?.value,'CURRENT UNSAVED BODY','compose body lost')
+              if(!focusOnly){
+               assert.equal(d.activeElement,q('.compose-textarea'),'compose focus lost')
+               assert.equal(q('.compose-textarea')?.selectionStart,3,'compose caret start lost')
+               assert.equal(q('.compose-textarea')?.selectionEnd,8,'compose caret end lost')
+              }
+             }
+             assert.equal(earlyPage,false,'pagination ran against stale cursor during replacement')
+             assert.deepEqual(faults,[])
+            }
+            assert.deepEqual(errors,[]);console.log('PASS',scenario,JSON.stringify(calls))
+           }catch(e){fails++;console.log('FAIL',scenario,e.message,JSON.stringify(calls),faults,errors)}
+           finally{gate.resolve();await w.happyDOM.abort();await w.happyDOM.close()}
+          }
+          process.exitCode=fails?1:0
+          REGRESSION_EOF
+          test "$(shasum -a 256 "$test_dir/focus.mjs" | awk '{print $1}')" = 'dd0b90029be54a39b0324a67fed8fef31b01512aa1ca1f199ff7a9d57046830e'
+          node "$test_dir/focus.mjs"

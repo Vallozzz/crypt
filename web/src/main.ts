@@ -43,7 +43,7 @@ import type {
 import { renderBand } from "./views/band"
 import { canPickFrom } from "./views/compose"
 import { renderFolders } from "./views/folders"
-import { draftCursorId, draftScopeRows, isDraftsScope, threadCursorId } from "./views/list"
+import { draftCursorId, draftScopeRows, isDraftsScope, renderList, threadCursorId } from "./views/list"
 import { renderLogin } from "./views/login"
 import { renderPalette, renderPaletteList } from "./views/palette"
 import { renderSettings } from "./views/settings"
@@ -556,6 +556,43 @@ function syncLoadMoreButton(): void {
   btn.textContent = busy ? "Loading…" : "Load more"
 }
 
+// Classic keeps its list mounted beside the composer. Refresh that list only,
+// leaving the live draft controls and their focus/caret untouched.
+function refreshComposeList(): void {
+  const c = state.compose
+  const tray = root.querySelector<HTMLElement>(".classic-list-col > .tray")
+  if (!c || !tray) {
+    syncLoadMoreButton()
+    return
+  }
+  const scroll = tray.querySelector<HTMLElement>(".list-scroll")?.scrollTop ?? 0
+  const active = document.activeElement
+  const focusSelector = active && tray.contains(active)
+    ? [".search-bar-input", '.search-bar button[aria-label="Clear search"]', ".list-footer > button", ".empty-state > button"]
+        .find((selector) => active.matches(selector))
+    : undefined
+  const selection = active instanceof HTMLInputElement && focusSelector === ".search-bar-input"
+    ? [active.selectionStart, active.selectionEnd, active.selectionDirection] as const
+    : null
+  const next = renderList(state, actions, {
+    showDock: false,
+    activeKey: draftCursorId(c.draft.id),
+    tag: "div",
+  })
+  tray.replaceWith(next)
+  const nextScroll = next.querySelector<HTMLElement>(".list-scroll")
+  if (nextScroll) nextScroll.scrollTop = scroll
+  if (focusSelector) {
+    const control = next.querySelector<HTMLElement>(focusSelector)
+    if (control && !(control instanceof HTMLButtonElement && control.disabled)) {
+      control.focus({ preventScroll: true })
+      if (control instanceof HTMLInputElement && selection && selection[0] !== null && selection[1] !== null) {
+        control.setSelectionRange(selection[0], selection[1], selection[2] ?? "none")
+      }
+    }
+  }
+}
+
 function resetSearchState(): void {
   state.searchQuery = null
   state.searchHits = []
@@ -649,7 +686,7 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
       render(preserveScroll || more)
     } else {
       updateTitle()
-      if (state.screen === "compose" && !runQueued) syncLoadMoreButton()
+      if (state.screen === "compose") refreshComposeList()
     }
     if (runQueued) void loadView({ more: true, preserveScroll: true })
   } catch (err) {
@@ -735,12 +772,12 @@ async function loadSearch(
         render(preserveScroll)
       } else {
         updateTitle()
-        if (state.screen === "compose" && !runQueued) syncLoadMoreButton()
+        if (state.screen === "compose") refreshComposeList()
       }
       if (runQueued) void loadSearch(query, true, { preserveScroll: true })
       return
     }
-    if (more && state.screen === "compose") syncLoadMoreButton()
+    if (more && state.screen === "compose") refreshComposeList()
     else render(more || preserveScroll)
     if (runQueued) void loadSearch(query, true, { preserveScroll: true })
   } catch (err) {
